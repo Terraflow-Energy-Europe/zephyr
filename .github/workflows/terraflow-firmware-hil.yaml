@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Asks the Terraflow firmware repository to test a commit of this fork on
+# its hardware-in-the-loop runner. The firmware repository reports the
+# result back to the commit as the "firmware/hil" status.
+#
+# This repository is public, so it never runs jobs on the hardware runner
+# itself: it only sends a repository_dispatch event. Pull requests from
+# other repositories get no secrets and are skipped.
+
+name: Terraflow firmware HIL
+
+on:
+  push:
+    branches:
+      - ad74416h-*
+  pull_request:
+    branches:
+      - ad74416h-*
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: >
+      github.repository == 'Terraflow-Energy-Europe/zephyr' && (
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch to the firmware repository
+        env:
+          GH_TOKEN: ${{ secrets.FIRMWARE_DISPATCH_TOKEN }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REF: ${{ github.event.pull_request.head.ref || github.ref_name }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::warning::FIRMWARE_DISPATCH_TOKEN is not set; not dispatching"
+            exit 0
+          fi
+          body=$(printf '{"event_type":"zephyr-fork","client_payload":%s}' \
+            "{\"sha\":\"${SHA}\",\"ref\":\"${REF}\"}")
+          curl --fail-with-body --silent --show-error -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/Terraflow-Energy-Europe/zephyr_firmware/dispatches \
+            -d "${body}"
+          echo "::notice::Dispatched ${SHA} (${REF}) to the firmware repository"
