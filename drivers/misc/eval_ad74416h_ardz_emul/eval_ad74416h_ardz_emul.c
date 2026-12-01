@@ -32,9 +32,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/util.h>
 
-#include <zephyr/drivers/mfd/ad74416h.h>
-#include "mfd_ad74416h_emul.h"
-#include "eval_ad74416h_ardz_emul.h"
+#include "eval_ad74416h_ardz_emul_priv.h"
 
 LOG_MODULE_REGISTER(eval_ad74416h_ardz_emul, CONFIG_EVAL_AD74416H_ARDZ_EMUL_LOG_LEVEL);
 
@@ -50,12 +48,6 @@ BUILD_ASSERT(CONFIG_EVAL_AD74416H_ARDZ_EMUL_INIT_PRIORITY < CONFIG_MFD_INIT_PRIO
 	     "The board emulator must be attached before the AD74416H driver starts");
 BUILD_ASSERT(CONFIG_EVAL_AD74416H_ARDZ_EMUL_DEVICE_INIT_PRIORITY > CONFIG_MFD_INIT_PRIORITY,
 	     "The board emulator device refers to the AD74416H");
-
-#define NUM_CH   AD74416H_NUM_CHANNELS
-#define NUM_GPIO AD74416H_NUM_GPIOS
-/* Circuit nodes, then one unknown per channel for the VIOUT output voltage */
-#define NUM_NODES (NUM_CH * EVAL_EMUL_NODE_COUNT)
-#define NUM_VARS  (NUM_NODES + NUM_CH)
 
 #define NODE(ch, n) ((ch) * EVAL_EMUL_NODE_COUNT + (n))
 #define VIOUT(ch)   (NUM_NODES + (ch))
@@ -95,53 +87,6 @@ enum out_mode {
 struct out_state {
 	enum out_mode mode;
 	double value;
-};
-
-struct eval_wire {
-	bool used;
-	uint8_t a;
-	uint8_t b;
-	double ohm;
-};
-
-struct eval_emul_cfg {
-	const struct emul *chip;
-	struct gpio_dt_spec reset_gpio;
-	struct gpio_dt_spec gpio_f_gpio;
-	int8_t jumpers[EVAL_EMUL_JUMPER_COUNT];
-	int32_t supply_uv;
-	int32_t temp_mdegc;
-};
-
-struct eval_emul_data {
-	const struct device *dev;
-	struct k_mutex lock;
-	struct ad74416h_emul_drive drive[NUM_CH];
-	struct eval_emul_load loads[NUM_CH][EVAL_EMUL_TERM_COUNT];
-	struct eval_wire wires[CONFIG_EVAL_AD74416H_ARDZ_EMUL_MAX_WIRES];
-	int8_t jumpers[EVAL_EMUL_JUMPER_COUNT];
-	int32_t supply_uv;
-	int32_t temp_mdegc;
-	/* Supply state last given to the AD74416H */
-	bool powered;
-	bool gpio_driven[NUM_GPIO];
-	bool gpio_level[NUM_GPIO];
-	int8_t gpio_injected[NUM_GPIO];
-	/* Header outputs: RESET (D4) active, GPIO_F level from A5 or -1 */
-	bool reset_active;
-	int8_t a5_level;
-	struct gpio_callback header_cb;
-	/* What the AD74416H emulator was last told, to only tell it changes */
-	struct {
-		bool bus_in_off;
-		bool bus_out_off;
-		bool alert_off;
-		bool adc_rdy_off;
-		uint8_t addr;
-	} applied;
-	/* Last solution, volts */
-	double v[NUM_VARS];
-	struct eval_emul_stats stats;
 };
 
 static const char *const jumper_names[EVAL_EMUL_JUMPER_COUNT] = {
@@ -363,8 +308,16 @@ static void stamp_channel(const struct eval_emul_cfg *cfg, const struct eval_emu
 	}
 }
 
-static void stamp_load(struct mna *m, int node, const struct eval_emul_load *load)
+static void stamp_load(struct eval_emul_data *data, struct mna *m, uint8_t ch,
+		       enum eval_emul_term term)
 {
+	struct eval_emul_load l = data->loads[ch][term];
+	const struct eval_emul_load *load = &l;
+	int node = term_node(ch, term);
+
+	/* A waveform sets the source value */
+	(void)eval_wave_source(data, ch, term, &l.value);
+
 	switch (load->type) {
 	case EVAL_EMUL_LOAD_SHORT:
 		stamp_g(m, node, -1, 1.0 / R_WIRE_OHM);
@@ -406,7 +359,7 @@ static int solve_once(const struct eval_emul_cfg *cfg, struct eval_emul_data *da
 			stamp_g(&m, isp, lf, 1.0 / R_WIRE_OHM);
 		}
 		for (int t = 0; t < EVAL_EMUL_TERM_COUNT; t++) {
-			stamp_load(&m, term_node(ch, t), &data->loads[ch][t]);
+			stamp_load(data, &m, ch, t);
 		}
 		stamp_channel(cfg, data, &m, ch, &out[ch]);
 	}
@@ -608,13 +561,14 @@ static void afe_drive_changed(void *ctx, uint8_t ch, const struct ad74416h_emul_
 
 	k_mutex_lock(&data->lock, K_FOREVER);
 	data->drive[ch] = *drive;
+	eval_rec_drive(data, ch, drive);
 	k_mutex_unlock(&data->lock);
 }
 
 /* Level on a GPIO_x line, and whether two sources disagree */
 static bool gpio_line(const struct eval_emul_data *data, uint8_t pin, bool *conflict)
 {
-	int8_t ext = data->gpio_injected[pin];
+	int8_t ext = data->gpio_wave[pin] >= 0 ? data->gpio_wave[pin] : data->gpio_injected[pin];
 
 	if (pin == 5 && ext < 0 && data->a5_level >= 0) {
 		ext = data->a5_level;
@@ -630,8 +584,7 @@ static bool gpio_line(const struct eval_emul_data *data, uint8_t pin, bool *conf
 	return ext > 0;
 }
 
-/* Give the AD74416H the level on each GPIO_x line. Call without the lock. */
-static void gpio_apply(const struct device *dev)
+void eval_emul_gpio_apply(const struct device *dev)
 {
 	const struct eval_emul_cfg *cfg = dev->config;
 	struct eval_emul_data *data = dev->data;
@@ -662,9 +615,10 @@ static void afe_gpio_changed(void *ctx, uint8_t pin, bool level, bool driven)
 	k_mutex_lock(&data->lock, K_FOREVER);
 	data->gpio_driven[pin] = driven;
 	data->gpio_level[pin] = level;
+	eval_rec_gpio(data, pin, level, driven);
 	k_mutex_unlock(&data->lock);
 
-	gpio_apply(dev);
+	eval_emul_gpio_apply(dev);
 }
 
 static const struct ad74416h_emul_afe_api afe_api = {
@@ -780,7 +734,7 @@ static void header_update(const struct device *dev)
 	if (reset) {
 		ad74416h_emul_hw_reset(cfg->chip);
 	}
-	gpio_apply(dev);
+	eval_emul_gpio_apply(dev);
 }
 
 static void header_changed(const struct device *port, struct gpio_callback *cb, uint32_t pins)
@@ -942,7 +896,7 @@ int eval_emul_gpio_inject(const struct device *dev, uint8_t pin, int level)
 	data->gpio_injected[pin] = level;
 	k_mutex_unlock(&data->lock);
 
-	gpio_apply(dev);
+	eval_emul_gpio_apply(dev);
 	return 0;
 }
 
@@ -1009,7 +963,7 @@ void eval_emul_supply_set(const struct device *dev, int32_t uv)
 	k_mutex_unlock(&data->lock);
 
 	jumpers_apply(dev);
-	gpio_apply(dev);
+	eval_emul_gpio_apply(dev);
 }
 
 int32_t eval_emul_supply_get(const struct device *dev)
@@ -1086,6 +1040,7 @@ static void state_defaults(const struct device *dev)
 	memset(data->wires, 0, sizeof(data->wires));
 	memcpy(data->jumpers, cfg->jumpers, sizeof(data->jumpers));
 	memset(data->gpio_injected, -1, sizeof(data->gpio_injected));
+	memset(data->gpio_wave, -1, sizeof(data->gpio_wave));
 	data->supply_uv = cfg->supply_uv;
 	data->temp_mdegc = cfg->temp_mdegc;
 	k_mutex_unlock(&data->lock);
@@ -1095,6 +1050,8 @@ void eval_emul_reset(const struct device *dev)
 {
 	struct eval_emul_data *data = dev->data;
 
+	eval_wave_reset(dev);
+	eval_rec_reset(dev);
 	state_defaults(dev);
 	jumpers_apply(dev);
 	header_update(dev);
@@ -1151,10 +1108,12 @@ static int eval_emul_attach(const struct device *dev)
 		return ret;
 	}
 
+	eval_wave_init(dev);
 	ad74416h_emul_afe_attach(cfg->chip, &afe_api, (void *)dev);
+	eval_rec_init(dev);
 	ad74416h_emul_timing_set(cfg->chip, IS_ENABLED(CONFIG_EVAL_AD74416H_ARDZ_EMUL_TIMING));
 	jumpers_apply(dev);
-	gpio_apply(dev);
+	eval_emul_gpio_apply(dev);
 
 	return 0;
 }

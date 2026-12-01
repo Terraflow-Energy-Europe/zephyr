@@ -206,10 +206,167 @@ const struct eval_emul_stats *eval_emul_stats_get(const struct device *dev);
 /**
  * @brief Return the board to its devicetree state.
  *
- * Removes loads, wires and injected levels, and restores the jumpers, supply
- * and temperature. Clears the statistics.
+ * Removes loads, wires, injected levels and waveforms, stops and clears
+ * recording, and restores the jumpers, supply and temperature. Clears the
+ * statistics.
  */
 void eval_emul_reset(const struct device *dev);
+
+/**
+ * @name SPICE waveforms
+ *
+ * Waveform files, for example exported from a SPICE simulation, drive a
+ * terminal source or a GPIO_x line over time. Each line of a file is a time in
+ * seconds and values, separated by spaces, tabs or commas: an LTspice PWL
+ * file, ngspice wrdata output or a CSV file. Numbers may have SPICE scale
+ * suffixes (f, p, n, u, m, k, meg, g). Lines that do not start with a number,
+ * such as headers, and lines starting with '*', ';' or '#' are skipped.
+ * Values are linearly interpolated, and hold their last value at the end
+ * unless looped. Time starts when the waveform starts.
+ * @{
+ */
+
+/** What a waveform drives */
+enum eval_emul_wave_kind {
+	/** Voltage source on a terminal, in volts */
+	EVAL_EMUL_WAVE_VSRC,
+	/** Current source into a terminal, in amps */
+	EVAL_EMUL_WAVE_ISRC,
+	/** GPIO_x line, high above EVAL_EMUL_GPIO_THRESHOLD_V */
+	EVAL_EMUL_WAVE_GPIO,
+};
+
+/** Threshold of a GPIO_x line driven by a waveform, in volts */
+#define EVAL_EMUL_GPIO_THRESHOLD_V 1.65
+
+struct eval_emul_wave_target {
+	enum eval_emul_wave_kind kind;
+	/** Channel, or GPIO pin 0 to 5 for EVAL_EMUL_WAVE_GPIO */
+	uint8_t index;
+	/** Terminal of a source */
+	enum eval_emul_term term;
+};
+
+/**
+ * @brief Parse a waveform target.
+ *
+ * "a.op" to "d.isn" for a voltage source on a terminal, with ":i" appended
+ * for a current source, or "gpio_a" to "gpio_f" for a GPIO_x line.
+ */
+int eval_emul_wave_target_parse(const char *str, struct eval_emul_wave_target *target);
+
+/**
+ * @brief Load a waveform for a target, replacing any it had.
+ *
+ * A source target replaces the load on its terminal with a voltage source
+ * (1 mohm series resistance) or a current source.
+ *
+ * @param path   Host file
+ * @param column Field with the values, 1 for the second; the first is time.
+ *               For ngspice wrdata with several vectors, vector n is at 2n + 1.
+ *
+ * @retval -ENOENT if the file cannot be read
+ * @retval -EINVAL if it has no points or times decrease
+ * @retval -E2BIG if it has more than CONFIG_EVAL_AD74416H_ARDZ_EMUL_WAVE_POINTS
+ * @retval -ENOMEM if all CONFIG_EVAL_AD74416H_ARDZ_EMUL_WAVES slots are in use
+ */
+int eval_emul_wave_load(const struct device *dev, const struct eval_emul_wave_target *target,
+			const char *path, int column);
+
+/** Start a loaded waveform from its first point. */
+int eval_emul_wave_start(const struct device *dev, const struct eval_emul_wave_target *target,
+			 bool loop);
+
+/** Stop and remove a waveform. The target keeps its last value. */
+int eval_emul_wave_stop(const struct device *dev, const struct eval_emul_wave_target *target);
+
+/** @} */
+
+/**
+ * @name SPICE source export
+ *
+ * Records DAC outputs and GPIO_x levels as the application drives them, and
+ * writes them as SPICE sources, so the application's outputs can drive a
+ * circuit simulation. Points are stored when a value changes, including each
+ * linear slew step, with the time since recording started.
+ * @{
+ */
+
+/** Recordable signals */
+enum eval_emul_signal {
+	/* DAC output of channel A to D: volts in VOUT, amps in IOUT, else 0 */
+	EVAL_EMUL_SIGNAL_DAC_A,
+	EVAL_EMUL_SIGNAL_DAC_B,
+	EVAL_EMUL_SIGNAL_DAC_C,
+	EVAL_EMUL_SIGNAL_DAC_D,
+	/* GPIO_A to GPIO_F as driven by the AD74416H, 0 V when not driven */
+	EVAL_EMUL_SIGNAL_GPIO_A,
+	EVAL_EMUL_SIGNAL_GPIO_B,
+	EVAL_EMUL_SIGNAL_GPIO_C,
+	EVAL_EMUL_SIGNAL_GPIO_D,
+	EVAL_EMUL_SIGNAL_GPIO_E,
+	EVAL_EMUL_SIGNAL_GPIO_F,
+	EVAL_EMUL_SIGNAL_COUNT,
+};
+
+/** Signal name, such as "dac_b" */
+const char *eval_emul_signal_name(enum eval_emul_signal signal);
+
+/** Signal with a name, or -EINVAL */
+int eval_emul_signal_find(const char *name);
+
+/** Select whether a signal is recorded. */
+int eval_emul_rec_select(const struct device *dev, enum eval_emul_signal signal, bool on);
+
+/** Start recording the selected signals, clearing earlier points. */
+void eval_emul_rec_start(const struct device *dev);
+
+/** Stop recording. The points stay until the next start or clear. */
+void eval_emul_rec_stop(const struct device *dev);
+
+/** Drop the recorded points. */
+void eval_emul_rec_clear(const struct device *dev);
+
+/**
+ * @brief Set how GPIO_x levels are written.
+ *
+ * @param vhigh_uv High level in microvolts, 3.3 V by default
+ * @param trise_ns Edge time in nanoseconds, 10 ns by default
+ */
+void eval_emul_rec_gpio_opts(const struct device *dev, int32_t vhigh_uv, uint32_t trise_ns);
+
+/** Recording state of a signal */
+struct eval_emul_rec_info {
+	bool selected;
+	/** Points held */
+	uint32_t points;
+	/** Points lost because the buffer was full */
+	uint32_t dropped;
+};
+
+int eval_emul_rec_info(const struct device *dev, enum eval_emul_signal signal,
+		       struct eval_emul_rec_info *info);
+
+/** Files to write */
+#define EVAL_EMUL_REC_PWL BIT(0)
+#define EVAL_EMUL_REC_INC BIT(1)
+
+/**
+ * @brief Write the recorded signals to host files.
+ *
+ * EVAL_EMUL_REC_PWL writes one PWL file per signal, <prefix>_<signal>.pwl,
+ * with "time value" lines for an LTspice PWL file= source or an ngspice
+ * filesource. EVAL_EMUL_REC_INC writes <prefix>.inc, a netlist fragment with
+ * an independent PWL source per signal, from node <signal> to ground: a
+ * current source for a DAC that last drove a current, otherwise a voltage
+ * source.
+ *
+ * @retval -ENODATA if no signal is selected
+ * @retval -EIO if a file cannot be written
+ */
+int eval_emul_rec_write(const struct device *dev, const char *prefix, uint8_t what);
+
+/** @} */
 
 #ifdef __cplusplus
 }
