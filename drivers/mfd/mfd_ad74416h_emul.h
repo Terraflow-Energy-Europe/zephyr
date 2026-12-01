@@ -138,6 +138,17 @@ void ad74416h_emul_bus_disconnect(const struct emul *target, bool input, bool ou
 /** Reset the device as the RESET pin does. */
 void ad74416h_emul_hw_reset(const struct emul *target);
 
+/**
+ * @brief Model conversion and linear slew timing.
+ *
+ * When enabled, conversion sequences take the data sheet conversion times and
+ * finish from the system work queue, continuous mode repeats until stopped,
+ * and linear DAC slew steps DAC_ACTIVE at the configured rate. Disabled by
+ * default: sequences complete at once and linear slew waits for
+ * ad74416h_emul_dac_settle().
+ */
+void ad74416h_emul_timing_set(const struct emul *target, bool enable);
+
 /** Read a register without side effects. */
 uint16_t ad74416h_emul_reg_get(const struct emul *target, uint8_t reg);
 
