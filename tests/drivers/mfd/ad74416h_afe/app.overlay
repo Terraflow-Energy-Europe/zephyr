@@ -1,0 +1,51 @@
+/*
+ * Copyright (c) 2026 Terraflow Energy Europe
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * AD74416H on an emulated SPI bus. The test attaches a mock analog front end.
+ */
+
+#include <zephyr/dt-bindings/mfd/ad74416h.h>
+
+&spi0 {
+	ad74416h: ad74416h@0 {
+		compatible = "adi,ad74416h";
+		reg = <0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		spi-max-frequency = <10000000>;
+		adi,dev-addr = <0>;
+		adi,internal-ref;
+		alert-gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+		adc-rdy-gpios = <&gpio0 11 GPIO_ACTIVE_LOW>;
+		adi,diag-assign = <AD74416H_DIAG_TEMP AD74416H_DIAG_AVDD_HI
+				   AD74416H_DIAG_VSENSEP AD74416H_DIAG_DVCC>;
+
+		channel@0 {
+			reg = <0>;
+			adi,ch-func = <AD74416H_CH_FUNC_VOUT>;
+		};
+
+		channel@1 {
+			reg = <1>;
+			adi,ch-func = <AD74416H_CH_FUNC_VIN>;
+		};
+
+		channel@2 {
+			reg = <2>;
+			adi,ch-func = <AD74416H_CH_FUNC_IIN_EXT_PWR>;
+		};
+
+		channel@3 {
+			reg = <3>;
+			adi,ch-func = <AD74416H_CH_FUNC_HIGH_IMP>;
+		};
+
+		ad74416h_gpio: gpio {
+			compatible = "adi,ad74416h-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+	};
+};
