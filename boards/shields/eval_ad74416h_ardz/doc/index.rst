@@ -172,6 +172,71 @@ The 24AA32A is described as ``eeprom_eval_ad74416h_ardz``. It is marked
 ``read-only`` because it holds the board identification that the ADI ACE
 software reads.
 
+Emulation on native_sim
+***********************
+
+On :zephyr:board:`native_sim`, an emulator stands in for the evaluation board
+and the AD74416H on it, so applications and their tests run on the host. List
+the :ref:`native_sim_arduino` shield first, which gives native_sim an Arduino
+header:
+
+.. zephyr-app-commands::
+   :zephyr-app: samples/drivers/mfd/ad74416h
+   :board: native_sim/native/64
+   :shield: native_sim_arduino,eval_ad74416h_ardz
+   :goals: build
+
+The shield's native_sim overlay adds the board emulator,
+``adi,eval-ad74416h-ardz-emul``. It enables the emulators and sets a 10 us
+system tick, so conversions take their data sheet times and the DAC slews at
+the configured rate.
+
+The board emulator models:
+
+- Each channel's 12 ohm RSENSE between SENSEHF and the I/OP_x terminal, and
+  the ISP_x and ISN_x sense terminals. I/ON_x is the field ground.
+- Loads from a terminal to ground (short, resistor, voltage or current source)
+  and wires between terminals. The network is solved at each conversion, with
+  the voltage output current limit and compliance.
+- The jumpers, with the defaults in `EVAL-AD74416H-ARDZ user guide UG-2153`_.
+  Properties ending in ``-open`` or ``-closed`` change a default, and tests can
+  move them at run time:
+
+  - P36 or P38 open, P8 off D10 or a P11 address that differs from
+    ``adi,dev-addr`` leave the driver without a working bus.
+  - P37, P42 and P43 cut ALERT and ADC_RDY.
+  - P39 with P40 connects RESET to D4, and with P41 connects GPIO_F to A5.
+  - P44 open without ``adi,internal-ref`` leaves the ADC without a reference,
+    so conversions read full scale.
+  - P46, P48, P50 and P52 connect ISP_x to I/OP_x.
+  - P7, P45, P47, P49 and P51 are stored only. P34 and P35 turn LEDs DS8 and
+    DS9 off. The power jumpers are not modelled.
+
+- The GPIO_x lines and the LEDs DS1 to DS6 on them, DS7 for the supply, DS8 for
+  ALERT and DS9 for ADC_RDY.
+- The 24 V supply on P54, with a power-on reset when it returns, and the
+  diagnostics: temperature, AVDD_HI, AVCC, DVCC and the sense pins.
+- The 24AA32A EEPROM, through the AT24 emulator.
+
+With the shell enabled, ``emul eval`` commands change the board while the
+application runs, as a test rig changes the real one. For example, with
+channel B driving 5 V, the loopback from I/OP_B to I/OP_A, and GPIO_C driven
+high from outside:
+
+.. code-block:: console
+
+   uart:~$ emul eval wire b.op a.op
+   uart:~$ emul eval gpio set c 1
+   uart:~$ emul eval led
+   ds1=0
+   ds2=0
+   ds3=1
+   ...
+   uart:~$ emul eval node a lf
+   lf_a_uv=5000000
+
+Tests in C use the same functions from ``eval_ad74416h_ardz_emul.h``.
+
 References
 **********
 
