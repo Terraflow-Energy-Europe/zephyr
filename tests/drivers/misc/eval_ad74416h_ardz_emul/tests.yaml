@@ -1,0 +1,16 @@
+# Copyright (c) 2026 Terraflow Energy Europe
+# SPDX-License-Identifier: Apache-2.0
+
+tests:
+  drivers.misc.eval_ad74416h_ardz_emul:
+    tags:
+      - drivers
+      - mfd
+      - emulation
+    platform_allow:
+      - native_sim
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim
+    extra_args:
+      - SHIELD="native_sim_arduino;eval_ad74416h_ardz"

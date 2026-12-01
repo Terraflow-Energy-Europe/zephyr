@@ -1,0 +1,19 @@
+/*
+ * Copyright (c) 2026 Terraflow Energy Europe
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * On native_sim, with the native_sim_arduino shield listed first, an emulator
+ * stands in for the evaluation board around the emulated AD74416H.
+ */
+
+#include <zephyr/dt-bindings/gpio/arduino-header-r3.h>
+
+/ {
+	eval_ad74416h_ardz_emul: eval-ad74416h-ardz-emul {
+		compatible = "adi,eval-ad74416h-ardz-emul";
+		adi,ad74416h = <&ad74416h>;
+		reset-gpios = <&arduino_header ARDUINO_HEADER_R3_D4 GPIO_ACTIVE_LOW>;
+		gpio-f-gpios = <&arduino_header ARDUINO_HEADER_R3_A5 GPIO_ACTIVE_HIGH>;
+	};
+};
