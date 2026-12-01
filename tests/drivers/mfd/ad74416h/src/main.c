@@ -625,3 +625,79 @@ ZTEST(ad74416h, test_convert_dac_din)
 	zassert_equal(th, 73);
 	zassert_equal(ad74416h_din_threshold_fixed_mv_to_code(31000, &th), -ERANGE);
 }
+
+ZTEST(ad74416h, test_convert_inverse)
+{
+	static const uint8_t ranges[] = {
+		AD74416H_ADC_RANGE_0_12V,     AD74416H_ADC_RANGE_PM_12V,
+		AD74416H_ADC_RANGE_PM_312MV,  AD74416H_ADC_RANGE_NEG_312MV_0,
+		AD74416H_ADC_RANGE_0_312MV,   AD74416H_ADC_RANGE_0_625MV,
+		AD74416H_ADC_RANGE_PM_104MV,  AD74416H_ADC_RANGE_PM_2V5,
+	};
+	static const uint32_t codes[] = {0, 1, 0x123456, 0x800000, 0xFFFFFE, 0xFFFFFF};
+	static const uint8_t diags[] = {
+		AD74416H_DIAG_AGND,    AD74416H_DIAG_TEMP,    AD74416H_DIAG_DVCC,
+		AD74416H_DIAG_AVCC,    AD74416H_DIAG_LDO1V8,  AD74416H_DIAG_AVDD_HI,
+		AD74416H_DIAG_AVDD_LO, AD74416H_DIAG_AVSS,    AD74416H_DIAG_LVIN,
+		AD74416H_DIAG_DO_VDD,  AD74416H_DIAG_VSENSEN, AD74416H_DIAG_AVDD_CH,
+	};
+	static const uint16_t diag_codes[] = {0, 1, 2616, 0x8000, 0xFFFF};
+
+	/* ADC voltage and current codes survive a round trip */
+	ARRAY_FOR_EACH(ranges, r) {
+		ARRAY_FOR_EACH(codes, c) {
+			int64_t nv = ad74416h_adc_code_to_nv(ranges[r], codes[c]);
+			int64_t na = ad74416h_adc_code_to_na(ranges[r], codes[c], 12000);
+
+			/* Signed, so that code 0 minus the tolerance does not wrap */
+			zassert_within((int64_t)ad74416h_adc_nv_to_code(ranges[r], nv),
+				       (int64_t)codes[c], 1, "range %u code 0x%06x", ranges[r],
+				       codes[c]);
+			zassert_within((int64_t)ad74416h_adc_na_to_code(ranges[r], na, 12000),
+				       (int64_t)codes[c], 1, "range %u code 0x%06x", ranges[r],
+				       codes[c]);
+		}
+	}
+
+	/* Out-of-range inputs clamp to the ends */
+	zassert_equal(ad74416h_adc_nv_to_code(AD74416H_ADC_RANGE_0_12V, -1000000000), 0);
+	zassert_equal(ad74416h_adc_nv_to_code(AD74416H_ADC_RANGE_0_12V, 13000000000LL), 0xFFFFFF);
+	zassert_equal(ad74416h_adc_nv_to_code(AD74416H_ADC_RANGE_NEG_312MV_0, -400000000),
+		      0xFFFFFF);
+	/* 5 V on 0-12 V */
+	zassert_equal(ad74416h_adc_nv_to_code(AD74416H_ADC_RANGE_0_12V, 5000000000LL), 0x6AAAAB);
+
+	/* Diagnostic codes */
+	ARRAY_FOR_EACH(diags, d) {
+		ARRAY_FOR_EACH(diag_codes, c) {
+			int64_t v = ad74416h_diag_code_to_value(diags[d], diag_codes[c], 0);
+
+			zassert_within((int32_t)ad74416h_diag_value_to_code(diags[d], v, 0),
+				       (int32_t)diag_codes[c], 1, "diag %u code 0x%04x", diags[d],
+				       diag_codes[c]);
+		}
+	}
+	zassert_equal(ad74416h_diag_value_to_code(AD74416H_DIAG_VSENSEP, 6000000, 24000000), 32768);
+	zassert_equal(ad74416h_diag_value_to_code(AD74416H_DIAG_VSENSEP, 5000000, INT32_MIN),
+		      32768);
+	zassert_within(ad74416h_diag_value_to_code(AD74416H_DIAG_I_DO_SRC, 1666667, 150), 32768, 1);
+	zassert_equal(ad74416h_diag_value_to_code(AD74416H_DIAG_TEMP, 25000, 0), 2616);
+	zassert_equal(ad74416h_diag_value_to_code(AD74416H_DIAG_AVCC, -1, 0), 0);
+
+	/* DAC codes */
+	for (uint32_t code = 0; code <= UINT16_MAX; code += 0x1111) {
+		uint16_t back;
+
+		zassert_ok(ad74416h_dac_uv_to_code(false, ad74416h_dac_code_to_uv(false, code),
+						   &back));
+		zassert_equal(back, code);
+		zassert_ok(ad74416h_dac_uv_to_code(true, ad74416h_dac_code_to_uv(true, code),
+						   &back));
+		zassert_equal(back, code);
+		zassert_ok(ad74416h_dac_ua_to_code(ad74416h_dac_code_to_ua(code), &back));
+		zassert_within((int32_t)back, (int32_t)code, 1);
+	}
+	zassert_equal(ad74416h_dac_code_to_uv(true, 0x8000), 0);
+	zassert_equal(ad74416h_dac_code_to_uv(false, 0x8000), 6000000);
+	zassert_equal(ad74416h_dac_code_to_ua(0x8000), 12500);
+}
