@@ -49,6 +49,26 @@ config EVAL_AD74416H_ARDZ_EMUL_SHELL
 	  jumpers, supply and temperature while an application runs, and to
 	  read node voltages, currents and LEDs.
 
+config EVAL_AD74416H_ARDZ_EMUL_SPICE
+	bool "SPICE waveforms"
+	default y
+	depends on NATIVE_LIBRARY
+	help
+	  Drive terminal sources and GPIO_x lines from waveform files, for
+	  example from a SPICE simulation, read from the host.
+
+if EVAL_AD74416H_ARDZ_EMUL_SPICE
+
+config EVAL_AD74416H_ARDZ_EMUL_WAVES
+	int "Waveforms that can be loaded at once"
+	default 4
+
+config EVAL_AD74416H_ARDZ_EMUL_WAVE_POINTS
+	int "Maximum points per waveform"
+	default 4096
+
+endif # EVAL_AD74416H_ARDZ_EMUL_SPICE
+
 config EVAL_AD74416H_ARDZ_EMUL_MAX_WIRES
 	int "Maximum number of wires between terminals"
 	default 8

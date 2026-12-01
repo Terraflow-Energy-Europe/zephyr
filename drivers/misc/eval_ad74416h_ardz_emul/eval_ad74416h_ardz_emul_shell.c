@@ -404,6 +404,82 @@ static int cmd_current(const struct shell *sh, size_t argc, char **argv)
 	return ret;
 }
 
+#ifdef CONFIG_EVAL_AD74416H_ARDZ_EMUL_SPICE
+static int parse_wave_target(const struct shell *sh, const char *s,
+			     struct eval_emul_wave_target *target)
+{
+	if (eval_emul_wave_target_parse(s, target) < 0) {
+		shell_error(sh, "Target must be <a-d>.<op|isp|isn>[:i] or gpio_<a-f>: %s", s);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int cmd_wave_load(const struct shell *sh, size_t argc, char **argv)
+{
+	struct eval_emul_wave_target target;
+	long column = 1;
+	int ret;
+
+	if (parse_wave_target(sh, argv[1], &target) < 0) {
+		return -EINVAL;
+	}
+	if (argc == 4) {
+		char *end;
+
+		column = strtol(argv[3], &end, 10);
+		if (*end != '\0' || column < 1) {
+			shell_error(sh, "Column must be 1 or more: %s", argv[3]);
+			return -EINVAL;
+		}
+	}
+
+	ret = eval_emul_wave_load(board, &target, argv[2], column);
+	if (ret < 0) {
+		shell_error(sh, "Cannot load %s: %d", argv[2], ret);
+	}
+
+	return ret;
+}
+
+static int cmd_wave_start(const struct shell *sh, size_t argc, char **argv)
+{
+	struct eval_emul_wave_target target;
+	bool loop = argc == 3 && strcmp(argv[2], "loop") == 0;
+
+	if (parse_wave_target(sh, argv[1], &target) < 0 || (argc == 3 && !loop)) {
+		return -EINVAL;
+	}
+
+	return eval_emul_wave_start(board, &target, loop);
+}
+
+static int cmd_wave_stop(const struct shell *sh, size_t argc, char **argv)
+{
+	struct eval_emul_wave_target target;
+
+	ARG_UNUSED(argc);
+
+	if (parse_wave_target(sh, argv[1], &target) < 0) {
+		return -EINVAL;
+	}
+
+	return eval_emul_wave_stop(board, &target);
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(
+	eval_wave_cmds,
+	SHELL_CMD_ARG(load, NULL,
+		      "Load a waveform file: load <a.op|a.op:i|gpio_a|...> <path> [column]",
+		      cmd_wave_load, 3, 1),
+	SHELL_CMD_ARG(start, NULL, "Play a loaded waveform: start <target> [loop]",
+		      cmd_wave_start, 2, 1),
+	SHELL_CMD_ARG(stop, NULL, "Stop and remove a waveform: stop <target>", cmd_wave_stop, 2,
+		      0),
+	SHELL_SUBCMD_SET_END);
+#endif /* CONFIG_EVAL_AD74416H_ARDZ_EMUL_SPICE */
+
 static int cmd_stats(const struct shell *sh, size_t argc, char **argv)
 {
 	const struct eval_emul_stats *s = eval_emul_stats_get(board);
@@ -462,6 +538,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD_ARG(node, NULL, "Node voltage: node <a-d> <hf|lf|isp|isn>", cmd_node, 3, 0),
 	SHELL_CMD_ARG(current, NULL, "Current out through RSENSE: current <a-d>", cmd_current, 2,
 		      0),
+	IF_ENABLED(CONFIG_EVAL_AD74416H_ARDZ_EMUL_SPICE,
+		   (SHELL_CMD(wave, &eval_wave_cmds, "SPICE waveforms", NULL),))
 	SHELL_CMD_ARG(stats, NULL, "Statistics", cmd_stats, 1, 0),
 	SHELL_CMD_ARG(reset, NULL, "Back to the devicetree state", cmd_reset, 1, 0),
 	SHELL_SUBCMD_SET_END);
