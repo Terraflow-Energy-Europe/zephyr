@@ -12,6 +12,10 @@
  * software reset and DAC update keys, write-1-to-clear alerts, ADC
  * sequences, digital I/O, HART alert registers, and the ALERT and ADC_RDY pins. It also
  * counts violations of the channel function switching rules.
+ *
+ * Conversion results come from codes set by a test, or from an analog front
+ * end that gives the voltages on the sense pins and the diagnostic sources.
+ * A board emulator attaches one with ad74416h_emul_afe_attach().
  */
 
 #define DT_DRV_COMPAT adi_ad74416h
@@ -49,6 +53,12 @@ struct ad74416h_emul_data {
 	uint16_t regs[256];
 	uint16_t readback;
 	uint32_t adc_codes[8];
+	/* Bit n: adc_codes[n] overrides the analog front end */
+	uint8_t adc_override;
+	const struct ad74416h_emul_afe_api *afe;
+	void *afe_ctx;
+	bool bus_in_off;
+	bool bus_out_off;
 	bool adc_hang;
 	bool cal_mem_fault;
 	uint16_t last_key;
@@ -181,6 +191,153 @@ static void adc_rdy_set(const struct emul *target, bool active)
 	}
 }
 
+static void drive_fill(const struct ad74416h_emul_data *data, int ch,
+		       struct ad74416h_emul_drive *drive)
+{
+	const uint16_t *r = data->regs;
+	uint16_t out = r[AD74416H_REG_OUTPUT_CONFIG(ch)];
+
+	drive->func = FIELD_GET(AD74416H_CH_FUNC, r[AD74416H_REG_CH_FUNC_SETUP(ch)]);
+	drive->bipolar = (out & AD74416H_OUT_VOUT_RANGE) != 0;
+	drive->i_limit_8ma = (out & AD74416H_OUT_I_LIMIT) != 0;
+	drive->dac_active = r[AD74416H_REG_DAC_ACTIVE(ch)];
+	drive->vout_uv = 0;
+	drive->iout_ua = 0;
+
+	switch (drive->func) {
+	case AD74416H_CH_FUNC_VOUT:
+		drive->vout_uv = ad74416h_dac_code_to_uv(drive->bipolar, drive->dac_active);
+		break;
+	case AD74416H_CH_FUNC_IOUT:
+	case AD74416H_CH_FUNC_IOUT_HART:
+		drive->iout_ua = ad74416h_dac_code_to_ua(drive->dac_active);
+		break;
+	default:
+		break;
+	}
+}
+
+/* Tell the front end that a channel's drive may have changed */
+static void drive_notify(struct ad74416h_emul_data *data, int ch)
+{
+	struct ad74416h_emul_drive drive;
+
+	if (data->afe == NULL || data->afe->drive_changed == NULL) {
+		return;
+	}
+
+	drive_fill(data, ch, &drive);
+	data->afe->drive_changed(data->afe_ctx, ch, &drive);
+}
+
+static void drive_notify_all(struct ad74416h_emul_data *data)
+{
+	for (int ch = 0; ch < NUM_CH; ch++) {
+		drive_notify(data, ch);
+	}
+}
+
+/* Tell the front end about a GPIO pin's output */
+static void gpio_notify(struct ad74416h_emul_data *data, int pin)
+{
+	uint16_t g = data->regs[AD74416H_REG_GPIO_CONFIG(pin)];
+	bool driven = FIELD_GET(AD74416H_GPIO_SELECT, g) == AD74416H_GPIO_SEL_GPO;
+
+	if (data->afe == NULL || data->afe->gpio_changed == NULL) {
+		return;
+	}
+
+	data->afe->gpio_changed(data->afe_ctx, pin, driven && (g & AD74416H_GPIO_GPO_DATA) != 0,
+				driven);
+}
+
+static void gpio_notify_all(struct ad74416h_emul_data *data)
+{
+	for (int pin = 0; pin < AD74416H_NUM_GPIOS; pin++) {
+		gpio_notify(data, pin);
+	}
+}
+
+/* Software, broadcast, hardware or power-on reset */
+static void device_reset(struct ad74416h_emul_data *data)
+{
+	reset_defaults(data);
+	data->stats.resets++;
+	drive_notify_all(data);
+	gpio_notify_all(data);
+}
+
+/* Voltage the ADC mux selects, in nanovolts (data sheet Table 23) */
+static int64_t mux_nv(const struct ad74416h_emul_pins *pins, uint8_t mux)
+{
+	switch (mux) {
+	case AD74416H_ADC_MUX_LF_TO_AGND:
+		return pins->senself_nv;
+	case AD74416H_ADC_MUX_HF_TO_LF:
+		return pins->sensehf_nv - pins->senself_nv;
+	case AD74416H_ADC_MUX_VSENSEN_TO_AGND:
+		return pins->vsensen_nv;
+	case AD74416H_ADC_MUX_LF_TO_VSENSEN:
+		return pins->senself_nv - pins->vsensen_nv;
+	default:
+		/* AGND to AGND */
+		return 0;
+	}
+}
+
+/* Code for a channel conversion */
+static uint32_t adc_channel_code(struct ad74416h_emul_data *data, int ch)
+{
+	uint16_t cfg = data->regs[AD74416H_REG_ADC_CONFIG(ch)];
+	struct ad74416h_emul_drive drive;
+	struct ad74416h_emul_pins pins;
+
+	if ((data->adc_override & BIT(ch)) != 0 || data->afe == NULL ||
+	    data->afe->pins_get == NULL) {
+		return data->adc_codes[ch];
+	}
+
+	drive_fill(data, ch, &drive);
+	if (data->afe->pins_get(data->afe_ctx, ch, &drive, &pins) < 0) {
+		return data->adc_codes[ch];
+	}
+
+	return ad74416h_adc_nv_to_code(FIELD_GET(AD74416H_ADC_CONV_RANGE, cfg),
+				       mux_nv(&pins, FIELD_GET(AD74416H_ADC_CONV_MUX, cfg)));
+}
+
+/* Code for a diagnostic slot */
+static uint16_t adc_diag_code(struct ad74416h_emul_data *data, int slot)
+{
+	const uint16_t *r = data->regs;
+	uint8_t diag = (r[AD74416H_REG_DIAG_ASSIGN] >> (4 * slot)) & 0xF;
+	int32_t aux = 0;
+	int64_t value;
+
+	if ((data->adc_override & BIT(4 + slot)) != 0 || data->afe == NULL ||
+	    data->afe->diag_get == NULL) {
+		return data->adc_codes[4 + slot] & 0xFFFF;
+	}
+
+	if (data->afe->diag_get(data->afe_ctx, diag, slot, &value) < 0) {
+		return data->adc_codes[4 + slot] & 0xFFFF;
+	}
+
+	if (diag == AD74416H_DIAG_VSENSEP) {
+		int64_t avdd_hi;
+
+		/* The VSENSEP scale depends on DIN_THRESH_MODE (Table 30) */
+		if ((r[AD74416H_REG_DIN_CONFIG1(slot)] & AD74416H_DIN_THRESH_MODE) != 0) {
+			aux = INT32_MIN;
+		} else if (data->afe->diag_get(data->afe_ctx, AD74416H_DIAG_AVDD_HI, slot,
+					       &avdd_hi) == 0) {
+			aux = CLAMP(avdd_hi, 0, INT32_MAX);
+		}
+	}
+
+	return ad74416h_diag_value_to_code(diag, value, aux);
+}
+
 static void func_defaults(struct ad74416h_emul_data *data, int ch, uint8_t func)
 {
 	uint16_t *r = data->regs;
@@ -296,22 +453,24 @@ static void adc_sequence(const struct emul *target, uint16_t ctrl)
 
 	for (int ch = 0; ch < NUM_CH; ch++) {
 		uint16_t cfg = r[AD74416H_REG_ADC_CONFIG(ch)];
+		uint32_t code;
 
 		if ((ctrl & AD74416H_CONV_CH_EN(ch)) == 0) {
 			continue;
 		}
+		code = adc_channel_code(data, ch);
 		r[AD74416H_REG_ADC_RESULT_UPR(ch)] =
 			FIELD_PREP(AD74416H_RES_CONV_RES_MUX,
 				   FIELD_GET(AD74416H_ADC_CONV_MUX, cfg)) |
 			FIELD_PREP(AD74416H_RES_CONV_RES_RANGE,
 				   FIELD_GET(AD74416H_ADC_CONV_RANGE, cfg)) |
 			FIELD_PREP(AD74416H_RES_CONV_SEQ_COUNT, data->seq_count) |
-			FIELD_PREP(AD74416H_RES_CONV_RES_UPR, data->adc_codes[ch] >> 16);
-		r[AD74416H_REG_ADC_RESULT(ch)] = data->adc_codes[ch] & 0xFFFF;
+			FIELD_PREP(AD74416H_RES_CONV_RES_UPR, code >> 16);
+		r[AD74416H_REG_ADC_RESULT(ch)] = code & 0xFFFF;
 	}
 	for (int d = 0; d < AD74416H_NUM_DIAGS; d++) {
 		if ((ctrl & AD74416H_CONV_DIAG_EN(d)) != 0) {
-			r[AD74416H_REG_ADC_DIAG_RESULT(d)] = data->adc_codes[4 + d] & 0xFFFF;
+			r[AD74416H_REG_ADC_DIAG_RESULT(d)] = adc_diag_code(data, d);
 		}
 	}
 
@@ -370,6 +529,7 @@ static void reg_write(const struct emul *target, uint8_t reg, uint16_t val)
 		switch (base) {
 		case AD74416H_REG_CH_FUNC_SETUP(0):
 			ch_func_write(data, ch, val);
+			drive_notify(data, ch);
 			break;
 		case AD74416H_REG_OUTPUT_CONFIG(0): {
 			uint16_t keep_hiz = AD74416H_OUT_VOUT_RANGE | AD74416H_OUT_VIOUT_DRV_EN_DLY;
@@ -383,6 +543,7 @@ static void reg_write(const struct emul *target, uint8_t reg, uint16_t val)
 			}
 			r[reg] = (val & ~AD74416H_OUT_HART_COMPL_SETTLED) |
 				 (r[reg] & AD74416H_OUT_HART_COMPL_SETTLED);
+			drive_notify(data, ch);
 			break;
 		}
 		case AD74416H_REG_DAC_CODE(0): {
@@ -393,6 +554,7 @@ static void reg_write(const struct emul *target, uint8_t reg, uint16_t val)
 			if ((out & AD74416H_OUT_WAIT_LDAC_CMD) == 0 &&
 			    FIELD_GET(AD74416H_OUT_SLEW_EN, out) != AD74416H_SLEW_LINEAR) {
 				r[AD74416H_REG_DAC_ACTIVE(ch)] = val;
+				drive_notify(data, ch);
 			}
 			break;
 		}
@@ -417,6 +579,7 @@ static void reg_write(const struct emul *target, uint8_t reg, uint16_t val)
 	switch (reg) {
 	case AD74416H_REG_GPIO_CONFIG(0)... AD74416H_REG_GPIO_CONFIG(5):
 		r[reg] = (val & ~AD74416H_GPIO_GPI_DATA) | (r[reg] & AD74416H_GPIO_GPI_DATA);
+		gpio_notify(data, reg - AD74416H_REG_GPIO_CONFIG(0));
 		break;
 	case AD74416H_REG_ADC_CONV_CTRL:
 		r[reg] = val & GENMASK(13, 0);
@@ -456,20 +619,19 @@ static void reg_write(const struct emul *target, uint8_t reg, uint16_t val)
 	case AD74416H_REG_CMD_KEY:
 		if (data->last_key == AD74416H_CMD_SW_RESET_KEY1 &&
 		    val == AD74416H_CMD_SW_RESET_KEY2) {
-			reset_defaults(data);
-			data->stats.resets++;
+			device_reset(data);
 		} else if (val == AD74416H_CMD_DAC_UPDATE) {
 			for (int c = 0; c < NUM_CH; c++) {
 				r[AD74416H_REG_DAC_ACTIVE(c)] = r[AD74416H_REG_DAC_CODE(c)];
 			}
+			drive_notify_all(data);
 		}
 		data->last_key = val;
 		break;
 	case AD74416H_REG_BROADCAST_CMD_KEY:
 		if (data->last_bcast_key == AD74416H_BCAST_SW_RESET_KEY1 &&
 		    val == AD74416H_BCAST_SW_RESET_KEY2) {
-			reset_defaults(data);
-			data->stats.resets++;
+			device_reset(data);
 		}
 		data->last_bcast_key = val;
 		break;
@@ -520,6 +682,20 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 		return -EINVAL;
 	}
 
+	if (data->bus_out_off && rx_bufs != NULL) {
+		/* MISO floats: the host reads zeros */
+		for (size_t i = 0; i < rx_bufs->count; i++) {
+			if (rx_bufs->buffers[i].buf != NULL) {
+				memset(rx_bufs->buffers[i].buf, 0, rx_bufs->buffers[i].len);
+			}
+		}
+	}
+
+	if (data->bus_in_off) {
+		/* The device sees no clocks */
+		return 0;
+	}
+
 	for (size_t i = 0; i < tx_bufs->count; i++) {
 		const struct spi_buf *b = &tx_bufs->buffers[i];
 
@@ -552,7 +728,7 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 	sys_put_be16(rb_val, &rx[2]);
 	rx[4] = crc8(rx, 4, CRC_POLY, 0, false);
 
-	if (rx_bufs != NULL) {
+	if (rx_bufs != NULL && !data->bus_out_off) {
 		size_t off = 0;
 
 		for (size_t i = 0; i < rx_bufs->count && off < FRAME_LEN; i++) {
@@ -615,7 +791,54 @@ void ad74416h_emul_adc_code_set(const struct emul *target, uint8_t index, uint32
 
 	if (index < ARRAY_SIZE(data->adc_codes)) {
 		data->adc_codes[index] = code;
+		data->adc_override |= BIT(index);
 	}
+}
+
+void ad74416h_emul_adc_code_clear(const struct emul *target, uint8_t index)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	if (index < ARRAY_SIZE(data->adc_codes)) {
+		data->adc_override &= ~BIT(index);
+	}
+}
+
+void ad74416h_emul_afe_attach(const struct emul *target, const struct ad74416h_emul_afe_api *api,
+			      void *ctx)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	data->afe = api;
+	data->afe_ctx = ctx;
+	drive_notify_all(data);
+	gpio_notify_all(data);
+}
+
+void ad74416h_emul_drive_get(const struct emul *target, uint8_t ch,
+			     struct ad74416h_emul_drive *drive)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	if (ch < NUM_CH) {
+		drive_fill(data, ch, drive);
+	}
+}
+
+void ad74416h_emul_bus_disconnect(const struct emul *target, bool input, bool output)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	data->bus_in_off = input;
+	data->bus_out_off = output;
+}
+
+void ad74416h_emul_hw_reset(const struct emul *target)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	device_reset(data);
+	alerts_update(target);
 }
 
 void ad74416h_emul_adc_hang(const struct emul *target, bool hang)
@@ -658,6 +881,7 @@ void ad74416h_emul_dac_settle(const struct emul *target, uint8_t ch)
 	struct ad74416h_emul_data *data = target->data;
 
 	data->regs[AD74416H_REG_DAC_ACTIVE(ch)] = data->regs[AD74416H_REG_DAC_CODE(ch)];
+	drive_notify(data, ch);
 }
 
 void ad74416h_emul_channel_alert_set(const struct emul *target, uint8_t ch, uint16_t bits)
