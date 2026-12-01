@@ -237,6 +237,47 @@ high from outside:
 
 Tests in C use the same functions from ``eval_ad74416h_ardz_emul.h``.
 
+SPICE waveforms and sources
+===========================
+
+Waveform files from the host drive a terminal source or a GPIO_x line, so a
+circuit simulation can stand in for what is connected to the board. LTspice
+PWL files, ngspice ``wrdata`` output and CSV files work, with SPICE scale
+suffixes. Each line is a time in seconds and values; pick the value column
+when there are several:
+
+.. code-block:: console
+
+   uart:~$ emul eval wave load a.op sensor.pwl
+   uart:~$ emul eval wave start a.op loop
+   uart:~$ emul eval wave load gpio_c sim.csv 3
+   uart:~$ emul eval wave start gpio_c
+
+``a.op`` is a voltage source on I/OP_A, ``a.op:i`` a current source into it,
+and ``gpio_c`` the GPIO_C line, high above 1.65 V.
+
+The other way round, the DAC outputs and GPIO_x levels that the application
+drives are recorded and written as SPICE sources: a PWL file per signal and a
+netlist fragment to include in a simulation:
+
+.. code-block:: console
+
+   uart:~$ emul eval rec add dac_b gpio_a
+   uart:~$ emul eval rec start
+   ...
+   uart:~$ emul eval rec stop
+   uart:~$ emul eval rec write run1
+
+.. code-block:: spice
+
+   .include run1.inc
+   * VDAC_B drives node dac_b, VGPIO_A node gpio_a
+   RLOAD dac_b 0 1k
+
+To record a whole run without the shell, start the application with
+``--eval_rec=dac_b,gpio_a:run1``; the files are written when it exits.
+``--eval_wave=a.op=sensor.pwl`` plays a waveform from boot.
+
 References
 **********
 

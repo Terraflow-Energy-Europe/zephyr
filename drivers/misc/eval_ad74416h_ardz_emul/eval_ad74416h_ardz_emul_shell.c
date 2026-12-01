@@ -468,6 +468,145 @@ static int cmd_wave_stop(const struct shell *sh, size_t argc, char **argv)
 	return eval_emul_wave_stop(board, &target);
 }
 
+static int rec_select(const struct shell *sh, size_t argc, char **argv, bool on)
+{
+	for (size_t i = 1; i < argc; i++) {
+		int signal = eval_emul_signal_find(argv[i]);
+
+		if (signal < 0) {
+			shell_error(sh, "Signal must be dac_<a-d> or gpio_<a-f>: %s", argv[i]);
+			return -EINVAL;
+		}
+		(void)eval_emul_rec_select(board, signal, on);
+	}
+
+	return 0;
+}
+
+static int cmd_rec_add(const struct shell *sh, size_t argc, char **argv)
+{
+	return rec_select(sh, argc, argv, true);
+}
+
+static int cmd_rec_remove(const struct shell *sh, size_t argc, char **argv)
+{
+	return rec_select(sh, argc, argv, false);
+}
+
+static int cmd_rec_list(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	for (int s = 0; s < EVAL_EMUL_SIGNAL_COUNT; s++) {
+		struct eval_emul_rec_info info;
+
+		(void)eval_emul_rec_info(board, s, &info);
+		if (info.selected) {
+			shell_print(sh, "%s points=%u dropped=%u", eval_emul_signal_name(s),
+				    info.points, info.dropped);
+		}
+	}
+
+	return 0;
+}
+
+static int cmd_rec_start(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(sh);
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	eval_emul_rec_start(board);
+	return 0;
+}
+
+static int cmd_rec_stop(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(sh);
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	eval_emul_rec_stop(board);
+	return 0;
+}
+
+static int cmd_rec_clear(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(sh);
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	eval_emul_rec_clear(board);
+	return 0;
+}
+
+static int cmd_rec_write(const struct shell *sh, size_t argc, char **argv)
+{
+	uint8_t what = EVAL_EMUL_REC_PWL | EVAL_EMUL_REC_INC;
+	int ret;
+
+	if (argc == 3) {
+		if (strcmp(argv[2], "pwl") == 0) {
+			what = EVAL_EMUL_REC_PWL;
+		} else if (strcmp(argv[2], "inc") == 0) {
+			what = EVAL_EMUL_REC_INC;
+		} else if (strcmp(argv[2], "both") != 0) {
+			shell_error(sh, "Format must be pwl, inc or both");
+			return -EINVAL;
+		}
+	}
+
+	ret = eval_emul_rec_write(board, argv[1], what);
+	if (ret == -ENODATA) {
+		shell_error(sh, "No signals selected");
+	} else if (ret < 0) {
+		shell_error(sh, "Cannot write %s: %d", argv[1], ret);
+	}
+
+	return ret;
+}
+
+static int cmd_rec_opts(const struct shell *sh, size_t argc, char **argv)
+{
+	double vhigh;
+	char *end;
+	long trise;
+
+	ARG_UNUSED(argc);
+
+	if (parse_double(sh, argv[1], &vhigh) < 0 || vhigh <= 0) {
+		return -EINVAL;
+	}
+	trise = strtol(argv[2], &end, 10);
+	if (*end != '\0' || trise < 1) {
+		shell_error(sh, "Edge time in ns, 1 or more: %s", argv[2]);
+		return -EINVAL;
+	}
+
+	eval_emul_rec_gpio_opts(board, (int32_t)(vhigh * 1e6), trise);
+	return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(
+	eval_rec_cmds,
+	SHELL_CMD_ARG(add, NULL, "Record signals: add <dac_a..dac_d|gpio_a..gpio_f>...",
+		      cmd_rec_add, 2, 9),
+	SHELL_CMD_ARG(remove, NULL, "Stop recording signals: remove <signal>...", cmd_rec_remove,
+		      2, 9),
+	SHELL_CMD_ARG(list, NULL, "Recorded signals and points", cmd_rec_list, 1, 0),
+	SHELL_CMD_ARG(start, NULL, "Start recording, clearing earlier points", cmd_rec_start, 1,
+		      0),
+	SHELL_CMD_ARG(stop, NULL, "Stop recording", cmd_rec_stop, 1, 0),
+	SHELL_CMD_ARG(clear, NULL, "Drop recorded points", cmd_rec_clear, 1, 0),
+	SHELL_CMD_ARG(write, NULL,
+		      "Write SPICE sources: write <prefix> [pwl|inc|both], "
+		      "<prefix>_<signal>.pwl and <prefix>.inc",
+		      cmd_rec_write, 2, 1),
+	SHELL_CMD_ARG(opts, NULL, "GPIO_x level and edge: opts <vhigh volt> <trise ns>",
+		      cmd_rec_opts, 3, 0),
+	SHELL_SUBCMD_SET_END);
+
 SHELL_STATIC_SUBCMD_SET_CREATE(
 	eval_wave_cmds,
 	SHELL_CMD_ARG(load, NULL,
@@ -539,7 +678,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD_ARG(current, NULL, "Current out through RSENSE: current <a-d>", cmd_current, 2,
 		      0),
 	IF_ENABLED(CONFIG_EVAL_AD74416H_ARDZ_EMUL_SPICE,
-		   (SHELL_CMD(wave, &eval_wave_cmds, "SPICE waveforms", NULL),))
+		   (SHELL_CMD(wave, &eval_wave_cmds, "SPICE waveforms", NULL),
+		    SHELL_CMD(rec, &eval_rec_cmds, "Record outputs as SPICE sources", NULL),))
 	SHELL_CMD_ARG(stats, NULL, "Statistics", cmd_stats, 1, 0),
 	SHELL_CMD_ARG(reset, NULL, "Back to the devicetree state", cmd_reset, 1, 0),
 	SHELL_SUBCMD_SET_END);

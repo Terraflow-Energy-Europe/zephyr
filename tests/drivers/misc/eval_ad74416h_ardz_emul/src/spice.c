@@ -225,3 +225,175 @@ ZTEST(eval_ad74416h_ardz_emul_spice, test_errors)
 		zassert_equal(ret, i < CONFIG_EVAL_AD74416H_ARDZ_EMUL_WAVES ? 0 : -ENOMEM);
 	}
 }
+
+static char *file_read(const char *path)
+{
+	char *text;
+
+	zassert_true(eval_emul_native_read(path, &text) >= 0, "cannot read %s", path);
+	return text;
+}
+
+static int count_lines(const char *text)
+{
+	int n = 0;
+
+	for (; *text != '\0'; text++) {
+		n += *text == '\n';
+	}
+
+	return n;
+}
+
+static void vout_set(uint8_t ch, int32_t uv)
+{
+	uint16_t code;
+
+	zassert_ok(ad74416h_dac_uv_to_code(false, uv, &code));
+	zassert_ok(ad74416h_dac_set(dev, ch, code));
+}
+
+ZTEST(eval_ad74416h_ardz_emul_spice, test_rec_files)
+{
+	struct eval_emul_rec_info info;
+	char *text;
+
+	zassert_ok(eval_emul_rec_select(board, EVAL_EMUL_SIGNAL_DAC_B, true));
+	zassert_ok(eval_emul_rec_select(board, EVAL_EMUL_SIGNAL_GPIO_A, true));
+	zassert_ok(gpio_pin_configure(gpio, 0, GPIO_OUTPUT_INACTIVE));
+	eval_emul_rec_start(board);
+
+	k_msleep(10);
+	vout_set(1, 2000000);
+	k_msleep(10);
+	zassert_ok(gpio_pin_set(gpio, 0, 1));
+	k_msleep(10);
+	zassert_ok(gpio_pin_set(gpio, 0, 0));
+	eval_emul_rec_stop(board);
+
+	/* Changes after stopping are not recorded */
+	vout_set(1, 3000000);
+
+	zassert_ok(eval_emul_rec_info(board, EVAL_EMUL_SIGNAL_DAC_B, &info));
+	zassert_equal(info.points, 2);
+	zassert_ok(eval_emul_rec_info(board, EVAL_EMUL_SIGNAL_GPIO_A, &info));
+	zassert_equal(info.points, 3);
+
+	zassert_ok(eval_emul_rec_write(board, "rec_files", EVAL_EMUL_REC_PWL | EVAL_EMUL_REC_INC));
+
+	/* 0 V, then a 1 ns step to 2 V at about 10 ms */
+	text = file_read("rec_files_dac_b.pwl");
+	zassert_equal(count_lines(text), 3, "%s", text);
+	zassert_true(strncmp(text, "0.000000000 0.000000000\n0.01", 28) == 0, "%s", text);
+	zassert_not_null(strstr(text, " 2.0000"), "%s", text);
+	eval_emul_native_free(text);
+
+	/* Two edges of 10 ns at 3.3 V */
+	text = file_read("rec_files_gpio_a.pwl");
+	zassert_equal(count_lines(text), 5, "%s", text);
+	zassert_not_null(strstr(text, " 3.300000000\n"), "%s", text);
+	eval_emul_native_free(text);
+
+	text = file_read("rec_files.inc");
+	zassert_not_null(strstr(text, "\nVDAC_B dac_b 0 PWL(\n+ 0.000000000 0.000000000 "), "%s",
+			 text);
+	zassert_not_null(strstr(text, "\nVGPIO_A gpio_a 0 PWL(\n+ "), "%s", text);
+	zassert_is_null(strstr(text, "DAC_A"));
+	zassert_not_null(strstr(text, " )\n"));
+	eval_emul_native_free(text);
+}
+
+ZTEST(eval_ad74416h_ardz_emul_spice, test_rec_gpio_opts)
+{
+	char *text;
+
+	zassert_ok(eval_emul_rec_select(board, EVAL_EMUL_SIGNAL_GPIO_B, true));
+	zassert_ok(gpio_pin_configure(gpio, 1, GPIO_OUTPUT_INACTIVE));
+	eval_emul_rec_gpio_opts(board, 5000000, 1000);
+	eval_emul_rec_start(board);
+	k_msleep(5);
+	zassert_ok(gpio_pin_set(gpio, 1, 1));
+	eval_emul_rec_stop(board);
+
+	zassert_ok(eval_emul_rec_write(board, "rec_opts", EVAL_EMUL_REC_PWL));
+	text = file_read("rec_opts_gpio_b.pwl");
+	/* Held at 0 V until 1 us before the edge, then 5 V */
+	zassert_not_null(strstr(text, " 0.000000000\n0.00"), "%s", text);
+	zassert_not_null(strstr(text, " 5.000000000\n"), "%s", text);
+	eval_emul_native_free(text);
+}
+
+ZTEST(eval_ad74416h_ardz_emul_spice, test_rec_current)
+{
+	struct ad74416h_channel_config cfg;
+	char *text;
+
+	/* Channel B as a 4 mA current output */
+	zassert_ok(ad74416h_channel_config_get(dev, 1, &cfg));
+	cfg.func = AD74416H_CH_FUNC_IOUT;
+	zassert_ok(ad74416h_channel_configure(dev, 1, &cfg));
+
+	zassert_ok(eval_emul_rec_select(board, EVAL_EMUL_SIGNAL_DAC_B, true));
+	eval_emul_rec_start(board);
+	zassert_ok(ad74416h_dac_set(dev, 1, 10486));
+	eval_emul_rec_stop(board);
+
+	zassert_ok(eval_emul_rec_write(board, "rec_i", EVAL_EMUL_REC_INC));
+	text = file_read("rec_i.inc");
+	zassert_not_null(strstr(text, "\nIDAC_B 0 dac_b PWL("), "%s", text);
+	zassert_not_null(strstr(text, " 0.0040"), "%s", text);
+	eval_emul_native_free(text);
+}
+
+ZTEST(eval_ad74416h_ardz_emul_spice, test_rec_slew)
+{
+	struct eval_emul_rec_info info;
+
+	/* Linear slew: 0 to full scale in 128 steps of 208 us */
+	zassert_ok(ad74416h_dac_slew_set(dev, 1, AD74416H_SLEW_LINEAR, AD74416H_SLEW_STEP_0P8,
+					 AD74416H_SLEW_RATE_4K8HZ));
+	zassert_ok(eval_emul_rec_select(board, EVAL_EMUL_SIGNAL_DAC_B, true));
+	eval_emul_rec_start(board);
+	zassert_ok(ad74416h_dac_set(dev, 1, 0xFFFF));
+	k_msleep(40);
+	eval_emul_rec_stop(board);
+
+	zassert_ok(eval_emul_rec_info(board, EVAL_EMUL_SIGNAL_DAC_B, &info));
+	/* The buffer holds 64 points, so the earlier steps were dropped */
+	zassert_equal(info.points, CONFIG_EVAL_AD74416H_ARDZ_EMUL_REC_POINTS);
+	zassert_true(info.dropped > 0 && info.points + info.dropped > 100, "%u + %u points",
+		     info.points, info.dropped);
+}
+
+ZTEST(eval_ad74416h_ardz_emul_spice, test_rec_round_trip)
+{
+	struct eval_emul_wave_target a = target("a.op");
+
+	/* Record channel B stepping, then play it back into channel A */
+	zassert_ok(eval_emul_rec_select(board, EVAL_EMUL_SIGNAL_DAC_B, true));
+	eval_emul_rec_start(board);
+	vout_set(1, 1000000);
+	k_msleep(100);
+	vout_set(1, 6000000);
+	k_msleep(100);
+	eval_emul_rec_stop(board);
+	zassert_ok(eval_emul_rec_write(board, "rec_trip", EVAL_EMUL_REC_PWL));
+
+	zassert_ok(eval_emul_wave_load(board, &a, "rec_trip_dac_b.pwl", 1));
+	zassert_ok(eval_emul_wave_start(board, &a, false));
+	k_msleep(50);
+	zassert_within(vin_uv(), 1000000, 2000);
+	k_msleep(100);
+	zassert_within(vin_uv(), 6000000, 2000);
+}
+
+ZTEST(eval_ad74416h_ardz_emul_spice, test_rec_errors)
+{
+	zassert_equal(eval_emul_rec_write(board, "rec_none", EVAL_EMUL_REC_INC), -ENODATA);
+	zassert_equal(eval_emul_rec_select(board, EVAL_EMUL_SIGNAL_COUNT, true), -EINVAL);
+	zassert_equal(eval_emul_signal_find("dac_e"), -EINVAL);
+	zassert_equal(eval_emul_signal_find("gpio_f"), EVAL_EMUL_SIGNAL_GPIO_F);
+
+	zassert_ok(eval_emul_rec_select(board, EVAL_EMUL_SIGNAL_DAC_A, true));
+	zassert_equal(eval_emul_rec_write(board, "no_such_dir/rec", EVAL_EMUL_REC_INC), -EIO);
+}

@@ -50,6 +50,23 @@ struct eval_wave {
 	double t[CONFIG_EVAL_AD74416H_ARDZ_EMUL_WAVE_POINTS];
 	double v[CONFIG_EVAL_AD74416H_ARDZ_EMUL_WAVE_POINTS];
 };
+
+struct eval_rec_point {
+	/* Nanoseconds since recording started */
+	int64_t t_ns;
+	/* Nanovolts or nanoamps for a DAC, the level for a GPIO_x line */
+	int64_t value;
+};
+
+struct eval_rec {
+	bool selected;
+	/* The DAC last drove a current */
+	bool current;
+	uint32_t head;
+	uint32_t count;
+	uint32_t dropped;
+	struct eval_rec_point points[CONFIG_EVAL_AD74416H_ARDZ_EMUL_REC_POINTS];
+};
 #endif
 
 struct eval_emul_cfg {
@@ -95,6 +112,11 @@ struct eval_emul_data {
 #ifdef CONFIG_EVAL_AD74416H_ARDZ_EMUL_SPICE
 	struct eval_wave waves[CONFIG_EVAL_AD74416H_ARDZ_EMUL_WAVES];
 	struct k_work_delayable wave_work;
+	struct eval_rec rec[EVAL_EMUL_SIGNAL_COUNT];
+	bool rec_running;
+	int64_t rec_start_ns;
+	int32_t rec_vhigh_uv;
+	uint32_t rec_trise_ns;
 #endif
 };
 
@@ -114,7 +136,41 @@ void eval_wave_reset(const struct device *dev);
 /* Value a waveform gives a terminal source now. Call with the lock held. */
 bool eval_wave_source(struct eval_emul_data *data, uint8_t ch, enum eval_emul_term term,
 		      double *value);
+void eval_rec_init(const struct device *dev);
+/* Stop recording and drop all points. Call without the lock. */
+void eval_rec_reset(const struct device *dev);
+/* Record a channel's drive or a GPIO_x output. Call with the lock held. */
+void eval_rec_drive(struct eval_emul_data *data, uint8_t ch,
+		    const struct ad74416h_emul_drive *drive);
+void eval_rec_gpio(struct eval_emul_data *data, uint8_t pin, bool level, bool driven);
 #else
+static inline void eval_rec_init(const struct device *dev)
+{
+	ARG_UNUSED(dev);
+}
+
+static inline void eval_rec_reset(const struct device *dev)
+{
+	ARG_UNUSED(dev);
+}
+
+static inline void eval_rec_drive(struct eval_emul_data *data, uint8_t ch,
+				  const struct ad74416h_emul_drive *drive)
+{
+	ARG_UNUSED(data);
+	ARG_UNUSED(ch);
+	ARG_UNUSED(drive);
+}
+
+static inline void eval_rec_gpio(struct eval_emul_data *data, uint8_t pin, bool level,
+				 bool driven)
+{
+	ARG_UNUSED(data);
+	ARG_UNUSED(pin);
+	ARG_UNUSED(level);
+	ARG_UNUSED(driven);
+}
+
 static inline void eval_wave_init(const struct device *dev)
 {
 	ARG_UNUSED(dev);

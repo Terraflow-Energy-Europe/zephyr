@@ -157,3 +157,25 @@ ZTEST(eval_ad74416h_ardz_emul_shell, test_wave)
 	run_fails("emul eval wave load b.op missing.pwl");
 	run_fails("emul eval wave start b.op");
 }
+
+ZTEST(eval_ad74416h_ardz_emul_shell, test_rec)
+{
+	struct eval_emul_rec_info info;
+
+	run("emul eval rec add dac_c gpio_d");
+	zassert_ok(eval_emul_rec_info(board, EVAL_EMUL_SIGNAL_GPIO_D, &info));
+	zassert_true(info.selected);
+	run("emul eval rec opts 5 20");
+	run("emul eval rec start");
+	run("emul eval gpio set d 1");
+	run("emul eval rec stop");
+	zassert_not_null(strstr(run("emul eval rec list"), "dac_c points=1 dropped=0"));
+	run("emul eval rec write shell_rec");
+	run("emul eval rec write shell_rec pwl");
+	run("emul eval rec remove dac_c");
+	run("emul eval rec clear");
+
+	run_fails("emul eval rec add dac_x");
+	run_fails("emul eval rec write shell_rec xyz");
+	run_fails("emul eval rec opts -1 10");
+}
