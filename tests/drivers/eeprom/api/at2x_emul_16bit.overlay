@@ -1,0 +1,24 @@
+/*
+ * Copyright (c) 2026 Terraflow Energy Europe
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * A 32 Kbit AT24 with 16-bit word addresses, such as the 24AA32A.
+ */
+
+/ {
+	aliases {
+		eeprom-1 = &i2c_eeprom;
+	};
+};
+
+&i2c0 {
+	i2c_eeprom: eeprom@52 {
+		compatible = "atmel,at24";
+		reg = <0x52>;
+		size = <4096>;
+		pagesize = <32>;
+		address-width = <16>;
+		timeout = <5>;
+	};
+};

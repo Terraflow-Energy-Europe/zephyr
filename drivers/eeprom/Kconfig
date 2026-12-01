@@ -48,8 +48,9 @@ config EEPROM_AT2X_EMUL
 	help
 	  This is an emulator for the Atmel AT24 series of I2C-attached EEPROMs.
 
-	  At present it only supports 8-bit addressing. The size of the EEPROM
-	  is given by the 'size' property. See the binding for further details.
+	  It supports 8 and 16-bit addressing, set by the 'address-width'
+	  property. The size of the EEPROM is given by the 'size' property. See
+	  the binding for further details.
 
 config EEPROM_AT24
 	bool "Atmel AT24 (and compatibles) I2C EEPROM driver"
