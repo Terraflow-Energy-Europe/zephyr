@@ -40,6 +40,15 @@ config EVAL_AD74416H_ARDZ_EMUL_TIMING
 	  slew the DAC at the configured rate. Use a system clock of at least
 	  10 kHz (SYS_CLOCK_TICKS_PER_SEC) for useful timing.
 
+config EVAL_AD74416H_ARDZ_EMUL_SHELL
+	bool "Shell commands"
+	default y
+	depends on SHELL
+	help
+	  "emul eval" shell commands to change loads, wires, GPIO_x levels,
+	  jumpers, supply and temperature while an application runs, and to
+	  read node voltages, currents and LEDs.
+
 config EVAL_AD74416H_ARDZ_EMUL_MAX_WIRES
 	int "Maximum number of wires between terminals"
 	default 8
