@@ -841,6 +841,18 @@ int ad74416h_adc_results_read(const struct device *dev, uint8_t ch_mask, uint8_t
 int64_t ad74416h_adc_code_to_nv(uint8_t range, uint32_t code);
 
 /**
+ * @brief ADC code for an input voltage, the inverse of ad74416h_adc_code_to_nv().
+ *
+ * Voltages outside the range give the nearest end of the code range.
+ *
+ * @param range AD74416H_ADC_RANGE_*
+ * @param nv    Input voltage in nanovolts
+ *
+ * @return 24-bit code
+ */
+uint32_t ad74416h_adc_nv_to_code(uint8_t range, int64_t nv);
+
+/**
  * @brief Current through RSENSE for an ADC code, in nanoamps.
  *
  * The sign follows the voltage from SENSEHF to SENSELF.
@@ -853,6 +865,18 @@ int64_t ad74416h_adc_code_to_nv(uint8_t range, uint32_t code);
  * @return Nanoamps
  */
 int64_t ad74416h_adc_code_to_na(uint8_t range, uint32_t code, uint32_t rsense_mohm);
+
+/**
+ * @brief ADC code for a current through RSENSE, the inverse of
+ *        ad74416h_adc_code_to_na().
+ *
+ * @param range       AD74416H_ADC_RANGE_*
+ * @param na          Current in nanoamps, positive from SENSEHF to SENSELF
+ * @param rsense_mohm Sense resistor in milliohms
+ *
+ * @return 24-bit code, clamped to the range
+ */
+uint32_t ad74416h_adc_na_to_code(uint8_t range, int64_t na, uint32_t rsense_mohm);
 
 /**
  * @brief RTD resistance for a resistance measurement code, in milliohms.
@@ -878,6 +902,19 @@ int64_t ad74416h_rtd_code_to_mohm(uint8_t range, uint32_t code);
  *         microamps for AD74416H_DIAG_I_DO_SRC.
  */
 int64_t ad74416h_diag_code_to_value(uint8_t diag, uint16_t code, int32_t aux);
+
+/**
+ * @brief Diagnostic code for a value, the inverse of
+ *        ad74416h_diag_code_to_value().
+ *
+ * @param diag  AD74416H_DIAG_* assigned to the slot.
+ * @param value Microvolts, milli-degrees Celsius for AD74416H_DIAG_TEMP, or
+ *              microamps for AD74416H_DIAG_I_DO_SRC.
+ * @param aux   As for ad74416h_diag_code_to_value().
+ *
+ * @return 16-bit diagnostic code, clamped to the code range
+ */
+uint16_t ad74416h_diag_value_to_code(uint8_t diag, int64_t value, int32_t aux);
 /** @} */
 
 /**
@@ -943,6 +980,16 @@ int ad74416h_dac_slew_set(const struct device *dev, uint8_t ch, uint8_t slew, ui
 int ad74416h_dac_uv_to_code(bool bipolar, int32_t uv, uint16_t *code);
 
 /**
+ * @brief Output voltage for a DAC code, the inverse of ad74416h_dac_uv_to_code().
+ *
+ * @param bipolar True for the bipolar output range
+ * @param code    DAC code
+ *
+ * @return Microvolts
+ */
+int32_t ad74416h_dac_code_to_uv(bool bipolar, uint16_t code);
+
+/**
  * @brief DAC code for a current output (0 to 25 mA) in microamps.
  *
  * @param ua   Current in microamps
@@ -952,6 +999,15 @@ int ad74416h_dac_uv_to_code(bool bipolar, int32_t uv, uint16_t *code);
  * @retval -errno on failure
  */
 int ad74416h_dac_ua_to_code(int32_t ua, uint16_t *code);
+
+/**
+ * @brief Output current for a DAC code, the inverse of ad74416h_dac_ua_to_code().
+ *
+ * @param code DAC code
+ *
+ * @return Microamps
+ */
+int32_t ad74416h_dac_code_to_ua(uint16_t code);
 /** @} */
 
 /**
