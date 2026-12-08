@@ -73,6 +73,11 @@ struct ad74416h_emul_data {
 	void *afe_ctx;
 	bool bus_in_off;
 	bool bus_out_off;
+	/* Device address set by the AD0 and AD1 pins */
+	uint8_t dev_addr;
+	/* ALERT and ADC_RDY not connected: the pins idle inactive */
+	bool alert_pin_off;
+	bool adc_rdy_pin_off;
 	bool timing;
 	/* The ADC ran a sequence since it was last idle or powered down */
 	bool adc_running;
@@ -191,8 +196,9 @@ static void alerts_update(const struct emul *target)
 
 	if (cfg->alert_gpio.port != NULL) {
 		/* RESET_OCCURRED has no mask bit */
-		bool active = (alert & ~r[AD74416H_REG_ALERT_MASK]) != 0 ||
-			      (alert & AD74416H_ALERT_RESET_OCCURRED) != 0;
+		bool active = !data->alert_pin_off &&
+			      ((alert & ~r[AD74416H_REG_ALERT_MASK]) != 0 ||
+			       (alert & AD74416H_ALERT_RESET_OCCURRED) != 0);
 		bool active_low = (cfg->alert_gpio.dt_flags & GPIO_ACTIVE_LOW) != 0;
 
 		(void)gpio_emul_input_set(cfg->alert_gpio.port, cfg->alert_gpio.pin,
@@ -203,6 +209,9 @@ static void alerts_update(const struct emul *target)
 static void adc_rdy_set(const struct emul *target, bool active)
 {
 	const struct ad74416h_emul_cfg *cfg = target->cfg;
+	const struct ad74416h_emul_data *data = target->data;
+
+	active = active && !data->adc_rdy_pin_off;
 
 	if (cfg->adc_rdy_gpio.port != NULL) {
 		bool active_low = (cfg->adc_rdy_gpio.dt_flags & GPIO_ACTIVE_LOW) != 0;
@@ -878,7 +887,6 @@ static uint16_t reg_read(struct ad74416h_emul_data *data, uint16_t addr)
 static int ad74416h_emul_io(const struct emul *target, const struct spi_config *config,
 			    const struct spi_buf_set *tx_bufs, const struct spi_buf_set *rx_bufs)
 {
-	const struct ad74416h_emul_cfg *cfg = target->cfg;
 	struct ad74416h_emul_data *data = target->data;
 	uint8_t tx[FRAME_LEN];
 	uint8_t rx[FRAME_LEN];
@@ -929,7 +937,7 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 	/* The read stage shifts out the register selected by READ_SELECT */
 	alerts_update(target);
 	rb_val = reg_read(data, data->readback);
-	rx[0] = BIT(7) | FIELD_PREP(GENMASK(5, 4), cfg->dev_addr) |
+	rx[0] = BIT(7) | FIELD_PREP(GENMASK(5, 4), data->dev_addr) |
 		FIELD_PREP(BIT(3), data->regs[AD74416H_REG_ALERT_STATUS] != 0) |
 		FIELD_PREP(BIT(2), (data->regs[AD74416H_REG_ALERT_STATUS] & GENMASK(15, 12)) != 0) |
 		FIELD_PREP(BIT(1), (data->regs[AD74416H_REG_ALERT_STATUS] & GENMASK(11, 8)) != 0) |
@@ -963,7 +971,7 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 
 	data->stats.frames++;
 
-	if (FIELD_GET(GENMASK(5, 4), tx[0]) == cfg->dev_addr) {
+	if (FIELD_GET(GENMASK(5, 4), tx[0]) == data->dev_addr) {
 		reg_write(target, tx[1], sys_get_be16(&tx[2]));
 	}
 
@@ -1053,6 +1061,29 @@ void ad74416h_emul_hw_reset(const struct emul *target)
 	k_mutex_lock(&data->lock, K_FOREVER);
 	device_reset(data);
 	alerts_update(target);
+	k_mutex_unlock(&data->lock);
+}
+
+void ad74416h_emul_dev_addr_set(const struct emul *target, uint8_t addr)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	data->dev_addr = addr & 0x3;
+	k_mutex_unlock(&data->lock);
+}
+
+void ad74416h_emul_irq_pins_disconnect(const struct emul *target, bool alert, bool adc_rdy)
+{
+	struct ad74416h_emul_data *data = target->data;
+	bool rdy;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	data->alert_pin_off = alert;
+	data->adc_rdy_pin_off = adc_rdy;
+	rdy = (data->regs[AD74416H_REG_LIVE_STATUS] & AD74416H_LIVE_ADC_DATA_RDY) != 0;
+	alerts_update(target);
+	adc_rdy_set(target, rdy);
 	k_mutex_unlock(&data->lock);
 }
 
@@ -1150,11 +1181,13 @@ void ad74416h_emul_stats_clear(const struct emul *target)
 
 static int ad74416h_emul_init(const struct emul *target, const struct device *parent)
 {
+	const struct ad74416h_emul_cfg *cfg = target->cfg;
 	struct ad74416h_emul_data *data = target->data;
 
 	ARG_UNUSED(parent);
 
 	data->target = target;
+	data->dev_addr = cfg->dev_addr;
 	k_mutex_init(&data->lock);
 	k_work_init_delayable(&data->adc_work, adc_work_handler);
 	for (int ch = 0; ch < NUM_CH; ch++) {

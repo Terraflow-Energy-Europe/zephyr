@@ -1,0 +1,5 @@
+# Copyright (c) 2026 Terraflow Energy Europe
+# SPDX-License-Identifier: Apache-2.0
+
+config SHIELD_NATIVE_SIM_ARDUINO
+	def_bool $(shields_list_contains,native_sim_arduino)
