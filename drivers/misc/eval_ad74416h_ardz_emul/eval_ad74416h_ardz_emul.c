@@ -561,6 +561,7 @@ static void afe_drive_changed(void *ctx, uint8_t ch, const struct ad74416h_emul_
 
 	k_mutex_lock(&data->lock, K_FOREVER);
 	data->drive[ch] = *drive;
+	eval_rec_drive(data, ch, drive);
 	k_mutex_unlock(&data->lock);
 }
 
@@ -614,6 +615,7 @@ static void afe_gpio_changed(void *ctx, uint8_t pin, bool level, bool driven)
 	k_mutex_lock(&data->lock, K_FOREVER);
 	data->gpio_driven[pin] = driven;
 	data->gpio_level[pin] = level;
+	eval_rec_gpio(data, pin, level, driven);
 	k_mutex_unlock(&data->lock);
 
 	eval_emul_gpio_apply(dev);
@@ -1049,6 +1051,7 @@ void eval_emul_reset(const struct device *dev)
 	struct eval_emul_data *data = dev->data;
 
 	eval_wave_reset(dev);
+	eval_rec_reset(dev);
 	state_defaults(dev);
 	jumpers_apply(dev);
 	header_update(dev);
@@ -1107,6 +1110,7 @@ static int eval_emul_attach(const struct device *dev)
 
 	eval_wave_init(dev);
 	ad74416h_emul_afe_attach(cfg->chip, &afe_api, (void *)dev);
+	eval_rec_init(dev);
 	ad74416h_emul_timing_set(cfg->chip, IS_ENABLED(CONFIG_EVAL_AD74416H_ARDZ_EMUL_TIMING));
 	jumpers_apply(dev);
 	eval_emul_gpio_apply(dev);
