@@ -1,0 +1,21 @@
+/*
+ * Copyright (c) 2026 Terraflow Energy Europe
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Channel A measures a voltage and channel B drives one.
+ */
+
+#include <zephyr/dt-bindings/mfd/ad74416h.h>
+
+&ad74416h {
+	channel@0 {
+		reg = <0>;
+		adi,ch-func = <AD74416H_CH_FUNC_VIN>;
+	};
+
+	channel@1 {
+		reg = <1>;
+		adi,ch-func = <AD74416H_CH_FUNC_VOUT>;
+	};
+};
