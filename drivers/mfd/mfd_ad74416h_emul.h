@@ -135,6 +135,16 @@ void ad74416h_emul_drive_get(const struct emul *target, uint8_t ch,
  */
 void ad74416h_emul_bus_disconnect(const struct emul *target, bool input, bool output);
 
+/** Change the device address, as the AD0 and AD1 pins set it. */
+void ad74416h_emul_dev_addr_set(const struct emul *target, uint8_t addr);
+
+/**
+ * @brief Disconnect the ALERT or ADC_RDY pins.
+ *
+ * A disconnected pin stays at its inactive level, as a pull-up holds it.
+ */
+void ad74416h_emul_irq_pins_disconnect(const struct emul *target, bool alert, bool adc_rdy);
+
 /** Reset the device as the RESET pin does. */
 void ad74416h_emul_hw_reset(const struct emul *target);
 

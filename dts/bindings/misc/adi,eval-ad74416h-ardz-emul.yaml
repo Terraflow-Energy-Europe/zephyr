@@ -1,0 +1,140 @@
+# Copyright (c) 2026 Terraflow Energy Europe
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Emulator of the EVAL-AD74416H-ARDZ evaluation board.
+
+  Models what surrounds the emulated AD74416H on the board: the RSENSE
+  resistors and screw terminals of each channel, loads connected to them, the
+  jumpers, the LEDs, the 24 V supply and the reference. Use it on native_sim
+  with the native_sim_arduino and eval_ad74416h_ardz shields.
+
+  Jumper properties describe changes from the defaults in user guide UG-2153.
+  Properties ending in -open remove a jumper that is fitted by default, and
+  properties ending in -closed fit one that is open by default. Tests can
+  change jumpers at run time.
+
+compatible: "adi,eval-ad74416h-ardz-emul"
+
+properties:
+  adi,ad74416h:
+    type: phandle
+    required: true
+    description: The AD74416H on the board.
+
+  reset-gpios:
+    type: phandle-array
+    description: |
+      Arduino pin that P40 connects to RESET (D4), normally GPIO_ACTIVE_LOW.
+      The board resets the AD74416H when the host drives it active with P39
+      and P40 closed.
+
+  gpio-f-gpios:
+    type: phandle-array
+    description: |
+      Arduino pin that P41 connects to GPIO_F (A5). The host drives GPIO_F
+      through it with P39 and P41 closed.
+
+  adi,p8-sync:
+    type: string
+    default: "d10"
+    enum:
+      - "d10"
+      - "a0"
+      - "a1"
+      - "a2"
+    description: |
+      Arduino pin P8 routes SYNC to. The emulated AD74416H is only selected
+      through D10, so other positions make it deaf to the host.
+
+  adi,p7-io-5v:
+    type: boolean
+    description: P7 on pins 2-3, 5 V digital I/O, instead of 3.3 V on pins 1-2.
+
+  adi,p34-closed:
+    type: boolean
+    description: P34 fitted, ALERT LED DS8 open-collector bypass.
+
+  adi,p35-closed:
+    type: boolean
+    description: P35 fitted, ADC_RDY LED DS9 open-collector bypass.
+
+  adi,p36-open:
+    type: boolean
+    description: P36 removed, the isolator does not drive SDO, so MISO floats.
+
+  adi,p37-open:
+    type: boolean
+    description: P37 removed, the isolator does not pass ALERT and ADC_RDY.
+
+  adi,p38-open:
+    type: boolean
+    description: P38 removed, the isolator does not pass SYNC, SDI and SCLK.
+
+  adi,p39-open:
+    type: boolean
+    description: P39 removed, the isolator does not pass RESET and GPIO_F.
+
+  adi,p40-closed:
+    type: boolean
+    description: P40 fitted, RESET from D4.
+
+  adi,p41-closed:
+    type: boolean
+    description: P41 fitted, GPIO_F from A5.
+
+  adi,p42-open:
+    type: boolean
+    description: P42 removed, ALERT does not reach D7.
+
+  adi,p43-open:
+    type: boolean
+    description: P43 removed, ADC_RDY does not reach D2.
+
+  adi,p44-open:
+    type: boolean
+    description: |
+      P44 removed, the ADR4525 does not drive REFIO. Conversions are invalid
+      unless the AD74416H uses its internal reference (adi,internal-ref).
+
+  adi,p45-closed:
+    type: boolean
+    description: P45 fitted, smart diode on GPIO_A. Stored only.
+
+  adi,p47-closed:
+    type: boolean
+    description: P47 fitted, smart diode on GPIO_B. Stored only.
+
+  adi,p49-closed:
+    type: boolean
+    description: P49 fitted, smart diode on GPIO_C. Stored only.
+
+  adi,p51-closed:
+    type: boolean
+    description: P51 fitted, smart diode on GPIO_D. Stored only.
+
+  adi,p46-open:
+    type: boolean
+    description: P46 removed, ISP_A is not connected to I/OP_A (4-wire).
+
+  adi,p48-open:
+    type: boolean
+    description: P48 removed, ISP_B is not connected to I/OP_B (4-wire).
+
+  adi,p50-open:
+    type: boolean
+    description: P50 removed, ISP_C is not connected to I/OP_C (4-wire).
+
+  adi,p52-open:
+    type: boolean
+    description: P52 removed, ISP_D is not connected to I/OP_D (4-wire).
+
+  adi,supply-microvolt:
+    type: int
+    default: 24000000
+    description: Supply on P54. 0 means no supply.
+
+  adi,ambient-millicelsius:
+    type: int
+    default: 25000
+    description: Die temperature the AD74416H reports.

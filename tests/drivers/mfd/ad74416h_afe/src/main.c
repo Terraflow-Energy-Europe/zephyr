@@ -103,6 +103,8 @@ static void before_each(void *fixture)
 	ad74416h_emul_afe_attach(emul, NULL, NULL);
 	ad74416h_emul_timing_set(emul, false);
 	ad74416h_emul_bus_disconnect(emul, false, false);
+	ad74416h_emul_dev_addr_set(emul, 0);
+	ad74416h_emul_irq_pins_disconnect(emul, false, false);
 	for (int i = 0; i < 8; i++) {
 		ad74416h_emul_adc_code_clear(emul, i);
 	}
@@ -282,6 +284,30 @@ ZTEST(ad74416h_afe, test_bus_disconnect)
 	ad74416h_emul_bus_disconnect(emul, false, false);
 	zassert_ok(ad74416h_reg_read(dev, AD74416H_REG_SCRATCH(0), &val));
 	zassert_equal(val, 0x1234);
+}
+
+ZTEST(ad74416h_afe, test_dev_addr)
+{
+	uint16_t val;
+
+	/* The device no longer answers to the address the driver uses */
+	ad74416h_emul_dev_addr_set(emul, 2);
+	zassert_not_ok(ad74416h_reg_read(dev, AD74416H_REG_SCRATCH(0), &val));
+
+	ad74416h_emul_dev_addr_set(emul, 0);
+	zassert_ok(ad74416h_reg_read(dev, AD74416H_REG_SCRATCH(0), &val));
+}
+
+ZTEST(ad74416h_afe, test_irq_pins_disconnect)
+{
+	uint32_t results[8];
+
+	/* Without ADC_RDY the driver never hears that the sequence finished */
+	ad74416h_emul_irq_pins_disconnect(emul, false, true);
+	zassert_equal(ad74416h_adc_convert(dev, BIT(1), 0, results, K_MSEC(20)), -ETIMEDOUT);
+
+	ad74416h_emul_irq_pins_disconnect(emul, false, false);
+	zassert_ok(ad74416h_adc_convert(dev, BIT(1), 0, results, K_MSEC(20)));
 }
 
 ZTEST(ad74416h_afe, test_hw_reset)
