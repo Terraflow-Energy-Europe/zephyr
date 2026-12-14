@@ -1,0 +1,9 @@
+# Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+board:
+  name: esp32s3_supermini
+  full_name: ESP32-S3 SuperMini
+  vendor: others
+  socs:
+    - name: esp32s3

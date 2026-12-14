@@ -1,0 +1,22 @@
+# Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+identifier: esp32s3_supermini/esp32s3/procpu
+name: ESP32-S3 SuperMini PROCPU
+type: mcu
+arch: xtensa
+toolchain:
+  - zephyr
+supported:
+  - counter
+  - dma
+  - entropy
+  - gpio
+  - i2c
+  - input
+  - led_strip
+  - pwm
+  - spi
+  - uart
+  - watchdog
+vendor: others
