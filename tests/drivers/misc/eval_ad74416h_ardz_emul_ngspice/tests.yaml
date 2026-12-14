@@ -1,0 +1,19 @@
+# Copyright (c) 2026 Terraflow Energy Europe
+# SPDX-License-Identifier: Apache-2.0
+
+# Checks the board emulator's SPICE files against ngspice. The tests skip
+# themselves when ngspice is not installed.
+tests:
+  drivers.misc.eval_ad74416h_ardz_emul.ngspice:
+    tags:
+      - drivers
+      - emulation
+    platform_allow:
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    harness: pytest
+    extra_args:
+      - SHIELD="native_sim_arduino;eval_ad74416h_ardz"
+    extra_configs:
+      - CONFIG_UART_NATIVE_PTY_0_ON_STDINOUT=y

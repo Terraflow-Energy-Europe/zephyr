@@ -1,0 +1,11 @@
+# Copyright (c) 2026 Terraflow Energy Europe
+# SPDX-License-Identifier: Apache-2.0
+
+shield:
+  name: native_sim_arduino
+  full_name: Arduino R3 header for native_sim
+  vendor: others
+  supported_features:
+    - gpio
+    - i2c
+    - spi

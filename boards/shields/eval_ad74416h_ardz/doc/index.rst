@@ -172,6 +172,112 @@ The 24AA32A is described as ``eeprom_eval_ad74416h_ardz``. It is marked
 ``read-only`` because it holds the board identification that the ADI ACE
 software reads.
 
+Emulation on native_sim
+***********************
+
+On :zephyr:board:`native_sim`, an emulator stands in for the evaluation board
+and the AD74416H on it, so applications and their tests run on the host. List
+the :ref:`native_sim_arduino` shield first, which gives native_sim an Arduino
+header:
+
+.. zephyr-app-commands::
+   :zephyr-app: samples/drivers/mfd/ad74416h
+   :board: native_sim/native/64
+   :shield: native_sim_arduino,eval_ad74416h_ardz
+   :goals: build
+
+The shield's native_sim overlay adds the board emulator,
+``adi,eval-ad74416h-ardz-emul``. It enables the emulators and sets a 10 us
+system tick, so conversions take their data sheet times and the DAC slews at
+the configured rate.
+
+The board emulator models:
+
+- Each channel's 12 ohm RSENSE between SENSEHF and the I/OP_x terminal, and
+  the ISP_x and ISN_x sense terminals. I/ON_x is the field ground.
+- Loads from a terminal to ground (short, resistor, voltage or current source)
+  and wires between terminals. The network is solved at each conversion, with
+  the voltage output current limit and compliance.
+- The jumpers, with the defaults in `EVAL-AD74416H-ARDZ user guide UG-2153`_.
+  Properties ending in ``-open`` or ``-closed`` change a default, and tests can
+  move them at run time:
+
+  - P36 or P38 open, P8 off D10 or a P11 address that differs from
+    ``adi,dev-addr`` leave the driver without a working bus.
+  - P37, P42 and P43 cut ALERT and ADC_RDY.
+  - P39 with P40 connects RESET to D4, and with P41 connects GPIO_F to A5.
+  - P44 open without ``adi,internal-ref`` leaves the ADC without a reference,
+    so conversions read full scale.
+  - P46, P48, P50 and P52 connect ISP_x to I/OP_x.
+  - P7, P45, P47, P49 and P51 are stored only. P34 and P35 turn LEDs DS8 and
+    DS9 off. The power jumpers are not modelled.
+
+- The GPIO_x lines and the LEDs DS1 to DS6 on them, DS7 for the supply, DS8 for
+  ALERT and DS9 for ADC_RDY.
+- The 24 V supply on P54, with a power-on reset when it returns, and the
+  diagnostics: temperature, AVDD_HI, AVCC, DVCC and the sense pins.
+- The 24AA32A EEPROM, through the AT24 emulator.
+
+With the shell enabled, ``emul eval`` commands change the board while the
+application runs, as a test rig changes the real one. For example, with
+channel B driving 5 V, the loopback from I/OP_B to I/OP_A, and GPIO_C driven
+high from outside:
+
+.. code-block:: console
+
+   uart:~$ emul eval wire b.op a.op
+   uart:~$ emul eval gpio set c 1
+   uart:~$ emul eval led
+   ds1=0
+   ds2=0
+   ds3=1
+   ...
+   uart:~$ emul eval node a lf
+   lf_a_uv=5000000
+
+Tests in C use the same functions from ``eval_ad74416h_ardz_emul.h``.
+
+SPICE waveforms and sources
+===========================
+
+Waveform files from the host drive a terminal source or a GPIO_x line, so a
+circuit simulation can stand in for what is connected to the board. LTspice
+PWL files, ngspice ``wrdata`` output and CSV files work, with SPICE scale
+suffixes. Each line is a time in seconds and values; pick the value column
+when there are several:
+
+.. code-block:: console
+
+   uart:~$ emul eval wave load a.op sensor.pwl
+   uart:~$ emul eval wave start a.op loop
+   uart:~$ emul eval wave load gpio_c sim.csv 3
+   uart:~$ emul eval wave start gpio_c
+
+``a.op`` is a voltage source on I/OP_A, ``a.op:i`` a current source into it,
+and ``gpio_c`` the GPIO_C line, high above 1.65 V.
+
+The other way round, the DAC outputs and GPIO_x levels that the application
+drives are recorded and written as SPICE sources: a PWL file per signal and a
+netlist fragment to include in a simulation:
+
+.. code-block:: console
+
+   uart:~$ emul eval rec add dac_b gpio_a
+   uart:~$ emul eval rec start
+   ...
+   uart:~$ emul eval rec stop
+   uart:~$ emul eval rec write run1
+
+.. code-block:: spice
+
+   .include run1.inc
+   * VDAC_B drives node dac_b, VGPIO_A node gpio_a
+   RLOAD dac_b 0 1k
+
+To record a whole run without the shell, start the application with
+``--eval_rec=dac_b,gpio_a:run1``; the files are written when it exits.
+``--eval_wave=a.op=sensor.pwl`` plays a waveform from boot.
+
 References
 **********
 
