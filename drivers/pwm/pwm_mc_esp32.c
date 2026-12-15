@@ -46,8 +46,8 @@ LOG_MODULE_REGISTER(mcpwm_esp32, CONFIG_PWM_LOG_LEVEL);
 #define SKIP_IRQ_NUM        4U
 #define CAP_INT_MASK        7U
 #define CAP_INT_BASE_BIT    27U
-#define MCPWM_CHANNEL_NUM   8U
 #define CAPTURE_CHANNEL_IDX 6U
+#define MCPWM_CHANNEL_NUM   (CAPTURE_CHANNEL_IDX + MCPWM_LL_GET(CAPTURE_CHANNELS_PER_TIMER))
 #else
 #define MCPWM_CHANNEL_NUM 6U
 #endif /* CONFIG_PWM_CAPTURE */
@@ -205,13 +205,15 @@ static int mcpwm_esp32_get_cycles_per_sec(const struct device *dev, uint32_t cha
 					  uint64_t *cycles)
 {
 	struct mcpwm_esp32_config *config = (struct mcpwm_esp32_config *)dev->config;
-	struct mcpwm_esp32_channel_config *channel = &config->channel_config[channel_idx];
+	struct mcpwm_esp32_channel_config *channel;
 	struct mcpwm_esp32_data *data = (struct mcpwm_esp32_data *const)(dev)->data;
 
-	if (!channel) {
-		LOG_ERR("Error getting channel %d", channel_idx);
+	if (channel_idx >= MCPWM_CHANNEL_NUM) {
+		LOG_ERR("Invalid PWM channel %d", channel_idx);
 		return -EINVAL;
 	}
+
+	channel = &config->channel_config[channel_idx];
 
 #ifdef CONFIG_PWM_CAPTURE
 	if (channel->idx >= CAPTURE_CHANNEL_IDX) {
@@ -287,13 +289,16 @@ static int mcpwm_esp32_configure_capture(const struct device *dev, uint32_t chan
 {
 	struct mcpwm_esp32_config *config = (struct mcpwm_esp32_config *)dev->config;
 	struct mcpwm_esp32_data *data = (struct mcpwm_esp32_data *const)(dev)->data;
-	struct mcpwm_esp32_channel_config *channel = &config->channel_config[channel_idx];
-	struct mcpwm_esp32_capture_config *capture = &channel->capture;
+	struct mcpwm_esp32_channel_config *channel;
+	struct mcpwm_esp32_capture_config *capture;
 
-	if (!channel) {
-		LOG_ERR("Error getting channel %d", channel_idx);
+	if (channel_idx >= MCPWM_CHANNEL_NUM) {
+		LOG_ERR("Invalid PWM channel %d", channel_idx);
 		return -EINVAL;
 	}
+
+	channel = &config->channel_config[channel_idx];
+	capture = &channel->capture;
 
 	if ((channel->idx < CAPTURE_CHANNEL_IDX) || (channel->idx > CAPTURE_CHANNEL_IDX + 2)) {
 		LOG_ERR("PWM capture only supported on channels 6, 7 and 8");
@@ -325,13 +330,16 @@ static int mcpwm_esp32_disable_capture(const struct device *dev, uint32_t channe
 {
 	struct mcpwm_esp32_config *config = (struct mcpwm_esp32_config *)dev->config;
 	struct mcpwm_esp32_data *data = (struct mcpwm_esp32_data *const)(dev)->data;
-	struct mcpwm_esp32_channel_config *channel = &config->channel_config[channel_idx];
-	struct mcpwm_esp32_capture_config *capture = &channel->capture;
+	struct mcpwm_esp32_channel_config *channel;
+	struct mcpwm_esp32_capture_config *capture;
 
-	if (!channel) {
-		LOG_ERR("Error getting channel %d", channel_idx);
+	if (channel_idx >= MCPWM_CHANNEL_NUM) {
+		LOG_ERR("Invalid PWM channel %d", channel_idx);
 		return -EINVAL;
 	}
+
+	channel = &config->channel_config[channel_idx];
+	capture = &channel->capture;
 
 	if ((channel->idx < CAPTURE_CHANNEL_IDX) || (channel->idx > CAPTURE_CHANNEL_IDX + 2)) {
 		LOG_ERR("PWM capture only supported on channels 6, 7 and 8");
@@ -348,13 +356,16 @@ static int mcpwm_esp32_enable_capture(const struct device *dev, uint32_t channel
 {
 	struct mcpwm_esp32_config *config = (struct mcpwm_esp32_config *)dev->config;
 	struct mcpwm_esp32_data *data = (struct mcpwm_esp32_data *const)(dev)->data;
-	struct mcpwm_esp32_channel_config *channel = &config->channel_config[channel_idx];
-	struct mcpwm_esp32_capture_config *capture = &channel->capture;
+	struct mcpwm_esp32_channel_config *channel;
+	struct mcpwm_esp32_capture_config *capture;
 
-	if (!channel) {
-		LOG_ERR("Error getting channel %d", channel_idx);
+	if (channel_idx >= MCPWM_CHANNEL_NUM) {
+		LOG_ERR("Invalid PWM channel %d", channel_idx);
 		return -EINVAL;
 	}
+
+	channel = &config->channel_config[channel_idx];
+	capture = &channel->capture;
 
 	if (!capture->callback) {
 		LOG_ERR("Capture not configured");
