@@ -56,6 +56,7 @@ struct mcpwm_esp32_data {
 	mcpwm_hal_context_t hal;
 	uint32_t mcpwm_clk_hz;
 	struct k_sem cmd_sem;
+	uint8_t timers_started;
 };
 
 #ifdef CONFIG_PWM_CAPTURE
@@ -83,8 +84,8 @@ struct mcpwm_esp32_channel_config {
 	uint8_t timer_id;
 	uint8_t operator_id;
 	uint8_t generator_id;
-	uint32_t freq;
-	uint32_t duty;
+	uint32_t period_cycles;
+	uint32_t pulse_cycles;
 	uint8_t prescale;
 	bool inverted;
 #ifdef CONFIG_PWM_CAPTURE
@@ -110,26 +111,22 @@ struct mcpwm_esp32_config {
 static void mcpwm_esp32_duty_set(const struct device *dev,
 				 struct mcpwm_esp32_channel_config *channel)
 {
-	struct mcpwm_esp32_config *config = (struct mcpwm_esp32_config *)dev->config;
 	struct mcpwm_esp32_data *data = (struct mcpwm_esp32_data *const)(dev)->data;
 	int duty_mode;
-	uint32_t set_duty;
 
-	if (channel->duty == 0) {
+	if (channel->pulse_cycles == 0U) {
 		duty_mode = channel->inverted ? DUTY_MODE_FORCE_HIGH : DUTY_MODE_FORCE_LOW;
-	} else if (channel->duty == 100) {
+	} else if (channel->pulse_cycles >= channel->period_cycles) {
 		duty_mode = channel->inverted ? DUTY_MODE_FORCE_LOW : DUTY_MODE_FORCE_HIGH;
 	} else {
 		duty_mode = channel->inverted ? DUTY_MODE_ACTIVE_LOW : DUTY_MODE_ACTIVE_HIGH;
 	}
 
-	uint32_t timer_clk_hz =
-		data->mcpwm_clk_hz / (config->prescale + 1) / (channel->prescale + 1);
-
-	set_duty = (timer_clk_hz / channel->freq) * channel->duty / 100;
+	/* The output is active from the counter wrap until it reaches the compare value */
 	mcpwm_ll_operator_connect_timer(data->hal.dev, channel->operator_id, channel->timer_id);
 	mcpwm_ll_operator_set_compare_value(data->hal.dev, channel->operator_id,
-					    channel->generator_id, set_duty);
+					    channel->generator_id,
+					    MIN(channel->pulse_cycles, channel->period_cycles));
 	mcpwm_ll_operator_enable_update_compare_on_tez(data->hal.dev, channel->operator_id,
 						       channel->generator_id, true);
 
@@ -176,29 +173,24 @@ static void mcpwm_esp32_duty_set(const struct device *dev,
 	}
 }
 
-static int mcpwm_esp32_timer_set(const struct device *dev,
-				 struct mcpwm_esp32_channel_config *channel)
+static void mcpwm_esp32_timer_set(const struct device *dev,
+				  struct mcpwm_esp32_channel_config *channel)
 {
-	struct mcpwm_esp32_config *config = (struct mcpwm_esp32_config *)dev->config;
 	struct mcpwm_esp32_data *data = (struct mcpwm_esp32_data *const)(dev)->data;
 
-	__ASSERT_NO_MSG(channel->freq > 0);
+	__ASSERT_NO_MSG(channel->period_cycles > 0U);
 
 	mcpwm_ll_timer_set_clock_prescale(data->hal.dev, channel->timer_id, channel->prescale + 1);
 	mcpwm_ll_timer_set_count_mode(data->hal.dev, channel->timer_id, MCPWM_TIMER_COUNT_MODE_UP);
-	mcpwm_ll_timer_update_period_at_once(data->hal.dev, channel->timer_id);
 
-	uint32_t timer_clk_hz =
-		data->mcpwm_clk_hz / (config->prescale + 1) / (channel->prescale + 1);
-	if ((timer_clk_hz / channel->freq) > MCPWM_LL_MAX_COUNT_VALUE) {
-		LOG_ERR("Period too large for timer %d", channel->timer_id);
-		return -ENOTSUP;
+	/* Apply a new period at the next counter wrap while the timer runs */
+	if ((data->timers_started & BIT(channel->timer_id)) == 0U) {
+		mcpwm_ll_timer_update_period_at_once(data->hal.dev, channel->timer_id);
+	} else {
+		mcpwm_ll_timer_enable_update_period_on_tez(data->hal.dev, channel->timer_id, true);
 	}
 
-	mcpwm_ll_timer_set_peak(data->hal.dev, channel->timer_id, timer_clk_hz / channel->freq,
-				false);
-
-	return 0;
+	mcpwm_ll_timer_set_peak(data->hal.dev, channel->timer_id, channel->period_cycles, false);
 }
 
 static int mcpwm_esp32_get_cycles_per_sec(const struct device *dev, uint32_t channel_idx,
@@ -234,8 +226,6 @@ static int mcpwm_esp32_get_cycles_per_sec(const struct device *dev, uint32_t cha
 static int mcpwm_esp32_set_cycles(const struct device *dev, uint32_t channel_idx,
 				  uint32_t period_cycles, uint32_t pulse_cycles, pwm_flags_t flags)
 {
-	int ret = 0;
-	uint64_t clk_freq;
 	struct mcpwm_esp32_config *config = (struct mcpwm_esp32_config *)dev->config;
 	struct mcpwm_esp32_data *data = (struct mcpwm_esp32_data *const)(dev)->data;
 
@@ -247,26 +237,20 @@ static int mcpwm_esp32_set_cycles(const struct device *dev, uint32_t channel_idx
 
 	struct mcpwm_esp32_channel_config *channel = &config->channel_config[channel_idx];
 
-	/* Update PWM frequency according to period_cycles */
-	mcpwm_esp32_get_cycles_per_sec(dev, channel_idx, &clk_freq);
 	if (period_cycles == 0U) {
 		return -EINVAL;
 	}
 
-	channel->freq = (uint32_t)(clk_freq / period_cycles);
-	if (!channel->freq) {
-		return -EINVAL;
+	if (period_cycles > MCPWM_LL_MAX_COUNT_VALUE) {
+		LOG_ERR("Period too large for timer %d", channel->timer_id);
+		return -ENOTSUP;
 	}
 
 	k_sem_take(&data->cmd_sem, K_FOREVER);
 
-	ret = mcpwm_esp32_timer_set(dev, channel);
-	if (ret < 0) {
-		k_sem_give(&data->cmd_sem);
-		return ret;
-	}
-
-	channel->duty = DIV_ROUND_CLOSEST((uint64_t)pulse_cycles * 100ULL, period_cycles);
+	channel->period_cycles = period_cycles;
+	channel->pulse_cycles = pulse_cycles;
+	mcpwm_esp32_timer_set(dev, channel);
 
 	channel->inverted = (flags & PWM_POLARITY_INVERTED);
 
@@ -274,10 +258,11 @@ static int mcpwm_esp32_set_cycles(const struct device *dev, uint32_t channel_idx
 
 	mcpwm_ll_timer_set_start_stop_command(data->hal.dev, channel->timer_id,
 					      MCPWM_TIMER_START_NO_STOP);
+	data->timers_started |= BIT(channel->timer_id);
 
 	k_sem_give(&data->cmd_sem);
 
-	return ret;
+	return 0;
 }
 
 #ifdef CONFIG_PWM_CAPTURE
@@ -461,7 +446,7 @@ static void mcpwm_esp32_force_output(const struct device *dev, bool suspend)
 	for (int i = 0; i < n_ch; i++) {
 		const struct mcpwm_esp32_channel_config *channel = &config->channel_config[i];
 
-		if (channel->freq == 0) {
+		if (channel->period_cycles == 0U) {
 			continue;
 		}
 
