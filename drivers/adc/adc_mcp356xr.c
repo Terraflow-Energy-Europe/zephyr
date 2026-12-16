@@ -253,11 +253,28 @@ enum {
 
 #define REGISTER_ARRAY_SIZE (REGISTER_INDEX(MUX) + 1)
 
+/* Fastest internal master clock, fMCLK_INT (data sheet: 3.3 to 6.6 MHz) */
+#define MCP356XR_INTERNAL_CLOCK_MAX_HZ 6600000U
+
+/* Shortest wait between two status polls */
+#define MCP356XR_POLL_MIN_RETRY_US 100U
+
+/*
+ * Conversion time in DMCLK periods for each CONFIG1 OSR value:
+ * OSR3 x (OSR1 + 2) (data sheet DS20006181C, Equation 5-4 and Table 5-6).
+ */
+static const uint32_t mcp356xr_conversion_dmclk[] = {
+	96,   192,   384,   768,   1536,  2048,  3072,  5120,
+	9216, 17408, 21504, 25600, 41984, 50176, 82944, 99328,
+};
+
 struct adc_mcp356xr_config {
 	struct spi_dt_spec spi;
 #ifndef CONFIG_ADC_MCP356XR_POLL
 	struct gpio_dt_spec irq;
 #endif
+	/* MCLK in Hz, the fastest it can be; 0 if unknown */
+	uint32_t mclk_hz;
 	uint8_t address;
 	k_timeout_t vref_settle_time;
 	uint8_t init_reg_value[REGISTER_ARRAY_SIZE];
@@ -946,18 +963,64 @@ static int adc_mcp356xr_start_read(const struct device *dev, const struct adc_se
 	return adc_context_wait_for_completion(&(data->ctx));
 }
 
-static int adc_mcp356xr_wait_for_data(const struct device *dev)
+/*
+ * Shortest time a conversion with the current OSR and prescaler, and the
+ * given CONFIG2, can take, in microseconds; 0 if the clock is unknown.
+ */
+static uint32_t adc_mcp356xr_conversion_time_us(const struct device *dev, uint8_t config2)
 {
+	const struct adc_mcp356xr_config *config = dev->config;
+	struct adc_mcp356xr_data *data = dev->data;
+	uint8_t osr = MCP356XR_REGISTER_FIELD_GET(CONFIG1, OSR, data->config1_register);
+	uint8_t pre = MCP356XR_REGISTER_FIELD_GET(CONFIG1, PRE, data->config1_register);
+	uint64_t mclk_periods;
+
+	if (config->mclk_hz == 0U) {
+		return 0U;
+	}
+
+	/* DMCLK = MCLK / (4 x prescaler); the prescaler field is its log2 */
+	mclk_periods = ((uint64_t)mcp356xr_conversion_dmclk[osr] * 4U) << pre;
+
+	/* With AZ_MUX, each conversion is done twice */
+	if (MCP356XR_REGISTER_FIELD_GET(CONFIG2, AZ_MUX, config2) ==
+	    MCP356XR_REGISTER_CONFIG_FLAG_ENABLED) {
+		mclk_periods *= 2U;
+	}
+
+	return (uint32_t)(mclk_periods * USEC_PER_SEC / config->mclk_hz);
+}
+
+static int adc_mcp356xr_wait_for_data(const struct device *dev, uint32_t conversion_time_us)
+{
+#ifdef CONFIG_ADC_MCP356XR_POLL
+	/*
+	 * Poll first when the conversion can have ended at the fastest clock,
+	 * then about 16 times per conversion time, for a slower clock. Without
+	 * a known clock, poll at the configured period.
+	 */
+	k_timeout_t wait = K_MSEC(CONFIG_ADC_MCP356XR_POLLING_PERIOD_MS);
+	k_timeout_t retry = wait;
+
+	if (conversion_time_us > 0U) {
+		wait = K_USEC(conversion_time_us);
+		retry = K_USEC(MAX(conversion_time_us / 16U, MCP356XR_POLL_MIN_RETRY_US));
+	}
+#else
+	struct adc_mcp356xr_data *data = dev->data;
+
+	ARG_UNUSED(conversion_time_us);
+#endif
+
 	while (1) {
 		int err = 0;
 		bool data_ready = false;
 		bool por_occurred = false;
 
 #ifdef CONFIG_ADC_MCP356XR_POLL
-		k_sleep(K_MSEC(CONFIG_ADC_MCP356XR_POLLING_PERIOD_MS));
+		k_sleep(wait);
+		wait = retry;
 #else
-		struct adc_mcp356xr_data *data = dev->data;
-
 		k_sem_take(&(data->irq_occurred), K_FOREVER);
 #endif
 
@@ -1018,7 +1081,10 @@ static int adc_mcp356xr_run_acquisition_sequence(const struct device *dev)
 			return err;
 		}
 
-		err = adc_mcp356xr_wait_for_data(dev);
+		uint8_t config2 = adc_mcp356xr_channel_registers_get(dev, channel_id).config2;
+
+		err = adc_mcp356xr_wait_for_data(dev,
+						 adc_mcp356xr_conversion_time_us(dev, config2));
 		if (err) {
 			LOG_ERR("An error occurred while waiting for data (error = %d)", err);
 			return err;
@@ -1324,6 +1390,9 @@ static DEVICE_API(adc, adc_mcp356xr_api) = {
 #define ADC_MCP356XR_INIT(index)                                                                   \
 	static const struct adc_mcp356xr_config adc_mcp356xr_config_##index = {                    \
 		.spi = SPI_DT_SPEC_INST_GET(index, MCP356XR_SPI_OPERATION),                        \
+		.mclk_hz = DT_INST_PROP(index, use_internal_clock)                                 \
+				   ? MCP356XR_INTERNAL_CLOCK_MAX_HZ                                \
+				   : DT_INST_PROP_OR(index, clock_frequency, 0),                   \
 		.address = DT_INST_PROP(index, address),                                           \
 		.vref_settle_time = K_MSEC(DT_INST_PROP_OR(index, vref_settle_time_ms, 0)),        \
 		.init_reg_value =                                                                  \

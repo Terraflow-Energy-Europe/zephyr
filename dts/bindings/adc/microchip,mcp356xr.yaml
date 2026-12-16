@@ -74,6 +74,13 @@ properties:
     type: boolean
     description: |
       Use the internal ADC clock instead of providing it via the MCLK pin
+  clock-frequency:
+    type: int
+    description: |
+      Frequency in Hz of the clock on the MCLK pin, when use-internal-clock
+      is not set. With CONFIG_ADC_MCP356XR_POLL, the driver uses it to
+      first poll when a conversion can have ended; without it, it polls
+      every CONFIG_ADC_MCP356XR_POLLING_PERIOD_MS.
   enable-analog-clock-output:
     type: boolean
     description: |
