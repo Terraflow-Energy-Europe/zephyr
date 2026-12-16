@@ -282,6 +282,7 @@ struct adc_mcp356xr_data {
 	uint8_t config1_register;
 	struct k_mutex channel_registers_mutex;
 	struct channel_registers channel_registers[CONFIG_ADC_MCP356XR_ADC_CHANNEL_COUNT];
+	uint32_t acquisition_time_us[CONFIG_ADC_MCP356XR_ADC_CHANNEL_COUNT];
 
 	struct k_thread thread;
 	struct k_sem start_sequence;
@@ -1001,6 +1002,16 @@ static int adc_mcp356xr_run_acquisition_sequence(const struct device *dev)
 			data->wait_for_vref_stabilization = false;
 		}
 
+		k_mutex_lock(&(data->channel_registers_mutex), K_FOREVER);
+		uint32_t acquisition_time_us = data->acquisition_time_us[channel_id];
+
+		k_mutex_unlock(&(data->channel_registers_mutex));
+
+		/* let the input settle on the newly selected channel */
+		if (acquisition_time_us > 0U) {
+			k_sleep(K_USEC(acquisition_time_us));
+		}
+
 		err = adc_mcp356xr_start_conversion(dev);
 		if (err) {
 			LOG_ERR("Failed to start conversion (error = %d)", err);
@@ -1045,20 +1056,44 @@ static void adc_context_start_sampling(struct adc_context *ctx)
 	k_sem_give(&(data->start_sequence));
 }
 
+static int adc_mcp356xr_acquisition_time_us(uint16_t acquisition_time, uint32_t *time_us)
+{
+	uint32_t value = ADC_ACQ_TIME_VALUE(acquisition_time);
+
+	if (acquisition_time == ADC_ACQ_TIME_DEFAULT) {
+		*time_us = 0U;
+		return 0;
+	}
+
+	switch (ADC_ACQ_TIME_UNIT(acquisition_time)) {
+	case ADC_ACQ_TIME_MICROSECONDS:
+		*time_us = value;
+		return 0;
+	case ADC_ACQ_TIME_NANOSECONDS:
+		*time_us = DIV_ROUND_UP(value, NSEC_PER_USEC);
+		return 0;
+	default:
+		return -ENOTSUP;
+	}
+}
+
 static int adc_mcp356xr_channel_setup(const struct device *dev,
 				      const struct adc_channel_cfg *channel_cfg)
 {
+	struct adc_mcp356xr_data *data = dev->data;
 	int err = 0;
 	struct channel_registers registers;
+	uint32_t acquisition_time_us = 0U;
 
 	if (channel_cfg->channel_id >= CONFIG_ADC_MCP356XR_ADC_CHANNEL_COUNT) {
 		LOG_ERR("Channel id '%d' is not supported", channel_cfg->channel_id);
 		return -ENOTSUP;
 	}
 
-	if (channel_cfg->acquisition_time != ADC_ACQ_TIME_DEFAULT) {
+	err = adc_mcp356xr_acquisition_time_us(channel_cfg->acquisition_time, &acquisition_time_us);
+	if (err) {
 		LOG_ERR("unsupported acquisition_time '%d'", channel_cfg->acquisition_time);
-		return -ENOTSUP;
+		return err;
 	}
 
 	if (!channel_cfg->differential) {
@@ -1087,6 +1122,10 @@ static int adc_mcp356xr_channel_setup(const struct device *dev,
 	}
 
 	adc_mcp356xr_channel_registers_set(dev, channel_cfg->channel_id, registers);
+
+	k_mutex_lock(&(data->channel_registers_mutex), K_FOREVER);
+	data->acquisition_time_us[channel_cfg->channel_id] = acquisition_time_us;
+	k_mutex_unlock(&(data->channel_registers_mutex));
 
 	return 0;
 }
