@@ -10,6 +10,16 @@ config ADC_MCP356XR
 	help
 	  Enable MCP3561R/2R/4R ADC driver.
 
+	  A sequence of one channel with extra samplings, a zero
+	  interval and no callback runs as continuous conversions: a
+	  result every OSR DMCLK periods with no gap in the sampling,
+	  instead of one conversion time per result. With AZ_MUX, each
+	  result is an offset-cancelled pair of conversions, back to
+	  back, every two conversion times. Each result has to be read
+	  before the next one replaces it; when the driver thread is
+	  late, as it can be at an OSR below about 256, a result is
+	  skipped and the buffer holds fewer distinct conversions.
+
 if ADC_MCP356XR
 
 config ADC_MCP356XR_THREAD_STACK_SIZE

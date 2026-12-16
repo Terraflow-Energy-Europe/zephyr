@@ -295,6 +295,8 @@ struct adc_mcp356xr_data {
 
 	bool wait_for_vref_stabilization;
 	bool internal_vref_in_use;
+	/* the ADC converts continuously, for a sequence of back-to-back samplings */
+	bool continuous;
 
 	uint8_t config1_register;
 	struct k_mutex channel_registers_mutex;
@@ -869,7 +871,8 @@ static inline int adc_mcp356xr_get_status_and_sanitize(const struct device *dev,
 	return 0;
 }
 
-static int adc_mcp356xr_send_configuration(const struct device *dev, uint8_t channel_id)
+static int adc_mcp356xr_send_configuration(const struct device *dev, uint8_t channel_id,
+					   bool continuous)
 {
 	const struct adc_mcp356xr_config *config = dev->config;
 	struct adc_mcp356xr_data *data = dev->data;
@@ -885,6 +888,12 @@ static int adc_mcp356xr_send_configuration(const struct device *dev, uint8_t cha
 		[REGISTER_INDEX(CONFIG3)] = config->init_reg_value[REGISTER_INDEX(CONFIG3)],
 		[REGISTER_INDEX(IRQ)] = config->init_reg_value[REGISTER_INDEX(IRQ)],
 	};
+
+	if (continuous) {
+		MCP356XR_REGISTER_FIELD_SET(CONFIG3, CONV_MODE,
+					    config_buffer[REGISTER_INDEX(CONFIG3)],
+					    MCP356XR_REGISTER_CONFIG3_CONV_MODE_CONTINUOUS);
+	}
 
 	bool internal_vref_selected =
 		(MCP356XR_REGISTER_FIELD_GET(CONFIG0, VREF_SEL, channel_registers.config0) ==
@@ -991,6 +1000,75 @@ static uint32_t adc_mcp356xr_conversion_time_us(const struct device *dev, uint8_
 	return (uint32_t)(mclk_periods * USEC_PER_SEC / config->mclk_hz);
 }
 
+/*
+ * Shortest time between two results in continuous mode, in microseconds; 0 if
+ * the clock is unknown. That is OSR DMCLK periods: the conversion time less the
+ * SINC3 filter settling, 2 x OSR3 (data sheet DS20006181C, Equation 5-4). With
+ * AZ_MUX, the ADC resets the filter and converts each input polarity in turn,
+ * so a result comes every two conversion times (section 5.1.3).
+ */
+static uint32_t adc_mcp356xr_data_period_us(const struct device *dev, uint8_t config2)
+{
+	const struct adc_mcp356xr_config *config = dev->config;
+	struct adc_mcp356xr_data *data = dev->data;
+	uint8_t osr = MCP356XR_REGISTER_FIELD_GET(CONFIG1, OSR, data->config1_register);
+	uint8_t pre = MCP356XR_REGISTER_FIELD_GET(CONFIG1, PRE, data->config1_register);
+	uint32_t osr3 = MIN(32U << osr, 512U);
+	uint64_t mclk_periods;
+
+	if (MCP356XR_REGISTER_FIELD_GET(CONFIG2, AZ_MUX, config2) ==
+	    MCP356XR_REGISTER_CONFIG_FLAG_ENABLED) {
+		return adc_mcp356xr_conversion_time_us(dev, config2);
+	}
+
+	if (config->mclk_hz == 0U) {
+		return 0U;
+	}
+
+	mclk_periods = ((uint64_t)(mcp356xr_conversion_dmclk[osr] - 2U * osr3) * 4U) << pre;
+
+	return (uint32_t)(mclk_periods * USEC_PER_SEC / config->mclk_hz);
+}
+
+/*
+ * Back-to-back samplings of one channel run as continuous conversions: the
+ * filter is not reset between them, so a result comes every OSR DMCLK periods
+ * instead of every conversion time, with no gap in the sampling of the input.
+ * With AZ_MUX, the ADC itself runs offset-cancelled conversions back to back,
+ * without the configuration and start the driver sends for each one-shot
+ * conversion. Not with a callback, which can end or repeat the sequence at any
+ * sampling.
+ */
+static bool adc_mcp356xr_sequence_is_continuous(const struct device *dev)
+{
+	struct adc_mcp356xr_data *data = dev->data;
+	const struct adc_context *ctx = &(data->ctx);
+
+	return (ctx->sequence.options != NULL) && (ctx->options.extra_samplings > 0U) &&
+	       (ctx->options.interval_us == 0U) && (ctx->options.callback == NULL) &&
+	       (POPCOUNT(ctx->sequence.channels) == 1);
+}
+
+/* Stop continuous conversions and drop a data ready left from them */
+static int adc_mcp356xr_stop_continuous(const struct device *dev)
+{
+	struct adc_mcp356xr_data *data = dev->data;
+	int err;
+
+	data->continuous = false;
+
+	err = adc_mcp356xr_send_fast_command(dev, MCP356XR_FAST_COMMAND_ENTER_STANDBY);
+	if (err) {
+		LOG_ERR("Failed to stop continuous conversions (error = %d)", err);
+	}
+
+#ifndef CONFIG_ADC_MCP356XR_POLL
+	k_sem_reset(&(data->irq_occurred));
+#endif
+
+	return err;
+}
+
 static int adc_mcp356xr_wait_for_data(const struct device *dev, uint32_t conversion_time_us)
 {
 #ifdef CONFIG_ADC_MCP356XR_POLL
@@ -1051,40 +1129,56 @@ static int adc_mcp356xr_run_acquisition_sequence(const struct device *dev)
 	while (data->channels != 0) {
 		int err = 0;
 		int32_t read_value = 0;
+		uint32_t wait_us;
 
 		uint8_t channel_id = find_lsb_set(data->channels) - 1;
 
-		err = adc_mcp356xr_send_configuration(dev, channel_id);
-		if (err) {
-			LOG_ERR("Failed to configure channel %d (error = %d)", channel_id, err);
-			return err;
+		if (data->continuous) {
+			/* an earlier sampling started the conversions: take the next result */
+			uint8_t config2 =
+				adc_mcp356xr_channel_registers_get(dev, channel_id).config2;
+
+			wait_us = adc_mcp356xr_data_period_us(dev, config2);
+		} else {
+			bool continuous = adc_mcp356xr_sequence_is_continuous(dev);
+
+			err = adc_mcp356xr_send_configuration(dev, channel_id, continuous);
+			if (err) {
+				LOG_ERR("Failed to configure channel %d (error = %d)", channel_id,
+					err);
+				return err;
+			}
+
+			if (data->wait_for_vref_stabilization) {
+				k_sleep(config->vref_settle_time);
+				data->wait_for_vref_stabilization = false;
+			}
+
+			k_mutex_lock(&(data->channel_registers_mutex), K_FOREVER);
+			uint32_t acquisition_time_us = data->acquisition_time_us[channel_id];
+
+			k_mutex_unlock(&(data->channel_registers_mutex));
+
+			/* let the input settle on the newly selected channel */
+			if (acquisition_time_us > 0U) {
+				k_sleep(K_USEC(acquisition_time_us));
+			}
+
+			err = adc_mcp356xr_start_conversion(dev);
+			if (err) {
+				LOG_ERR("Failed to start conversion (error = %d)", err);
+				return err;
+			}
+
+			data->continuous = continuous;
+
+			uint8_t config2 =
+				adc_mcp356xr_channel_registers_get(dev, channel_id).config2;
+
+			wait_us = adc_mcp356xr_conversion_time_us(dev, config2);
 		}
 
-		if (data->wait_for_vref_stabilization) {
-			k_sleep(config->vref_settle_time);
-			data->wait_for_vref_stabilization = false;
-		}
-
-		k_mutex_lock(&(data->channel_registers_mutex), K_FOREVER);
-		uint32_t acquisition_time_us = data->acquisition_time_us[channel_id];
-
-		k_mutex_unlock(&(data->channel_registers_mutex));
-
-		/* let the input settle on the newly selected channel */
-		if (acquisition_time_us > 0U) {
-			k_sleep(K_USEC(acquisition_time_us));
-		}
-
-		err = adc_mcp356xr_start_conversion(dev);
-		if (err) {
-			LOG_ERR("Failed to start conversion (error = %d)", err);
-			return err;
-		}
-
-		uint8_t config2 = adc_mcp356xr_channel_registers_get(dev, channel_id).config2;
-
-		err = adc_mcp356xr_wait_for_data(dev,
-						 adc_mcp356xr_conversion_time_us(dev, config2));
+		err = adc_mcp356xr_wait_for_data(dev, wait_us);
 		if (err) {
 			LOG_ERR("An error occurred while waiting for data (error = %d)", err);
 			return err;
@@ -1238,22 +1332,41 @@ static void adc_mcp356xr_acquisition_thread(void *p1, void *p2, void *p3)
 
 		k_sem_take(&(data->start_sequence), K_FOREVER);
 
+		/*
+		 * Between continuous conversions, the next result may already have
+		 * signalled its data ready: keep it.
+		 */
+		if (!data->continuous) {
 #ifndef CONFIG_ADC_MCP356XR_POLL
-		k_sem_reset(&(data->irq_occurred));
+			k_sem_reset(&(data->irq_occurred));
 #endif
 
-		/* clear any leftover flags and sanitize state */
-		err = adc_mcp356xr_get_status_and_sanitize(dev, NULL, NULL, NULL);
-		if (err) {
-			LOG_ERR("Failed to sanitize ADC state (error = %d)", err);
-			adc_context_complete(&(data->ctx), err);
-			continue;
+			/* clear any leftover flags and sanitize state */
+			err = adc_mcp356xr_get_status_and_sanitize(dev, NULL, NULL, NULL);
+			if (err) {
+				LOG_ERR("Failed to sanitize ADC state (error = %d)", err);
+				adc_context_complete(&(data->ctx), err);
+				continue;
+			}
 		}
 
 		err = adc_mcp356xr_run_acquisition_sequence(dev);
 		if (err) {
+			if (data->continuous) {
+				(void)adc_mcp356xr_stop_continuous(dev);
+			}
 			adc_context_complete(&(data->ctx), err);
 			continue;
+		}
+
+		/* without a callback, the last sampling is known in advance */
+		if (data->continuous &&
+		    (data->ctx.sampling_index >= data->ctx.options.extra_samplings)) {
+			err = adc_mcp356xr_stop_continuous(dev);
+			if (err) {
+				adc_context_complete(&(data->ctx), err);
+				continue;
+			}
 		}
 
 		adc_context_on_sampling_done(&(data->ctx), data->dev);
