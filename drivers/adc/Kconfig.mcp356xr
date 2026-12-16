@@ -45,7 +45,10 @@ config ADC_MCP356XR_POLL
 	help
 	  Regularly poll the ADC to retrieve status flags instead of
 	  waiting for the ADC triggered IRQ. Useful in case the IRQ
-	  pin of the ADC is not wired.
+	  pin of the ADC is not wired. The first poll comes after the
+	  channel's acquisition time and the conversion time at the
+	  fastest clock, then polls follow at 1/16 of the conversion
+	  time, but at least 100 us apart.
 
 if ADC_MCP356XR_POLL
 config ADC_MCP356XR_POLLING_PERIOD_MS
@@ -53,7 +56,9 @@ config ADC_MCP356XR_POLLING_PERIOD_MS
 	default 1
 	help
 	  Time the driver's internal acquisition thread will wait
-	  between two ADC polling (in milliseconds).
+	  between two ADC polling (in milliseconds), when the clock
+	  frequency is not known: an external clock on the MCLK pin
+	  without the clock-frequency property.
 
 endif #ADC_MCP356XR_POLL
 
