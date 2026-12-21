@@ -17,6 +17,56 @@
 
 / {
 	/*
+	 * Supplies of the AD74416H from the MAX17691B flyback, headers P53,
+	 * P56, P59, P60 and P61 on FLYBACK and P31 on dual supply (UG-2153
+	 * Table 1 and Power Supplies). The regulators only describe the board,
+	 * so that self-tests know the nominal voltage of each rail. DO_VDD
+	 * comes from connector P32 by default (P33 pin 1 to pin 2), which is
+	 * not fitted, so the shield gives no do-vdd-supply.
+	 */
+	eval_ad74416h_ardz_avdd_hi: eval-ad74416h-ardz-avdd-hi {
+		compatible = "regulator-fixed";
+		regulator-name = "AVDD_HI";
+		regulator-min-microvolt = <21000000>;
+		regulator-max-microvolt = <21000000>;
+		regulator-always-on;
+	};
+
+	eval_ad74416h_ardz_avdd_lo: eval-ad74416h-ardz-avdd-lo {
+		compatible = "regulator-fixed";
+		regulator-name = "AVDD_LO";
+		regulator-min-microvolt = <13000000>;
+		regulator-max-microvolt = <13000000>;
+		regulator-always-on;
+	};
+
+	/* One flyback output, +AVCC_DVCC, feeds AVCC and DVCC */
+	eval_ad74416h_ardz_avcc_dvcc: eval-ad74416h-ardz-avcc-dvcc {
+		compatible = "regulator-fixed";
+		regulator-name = "AVCC_DVCC";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		regulator-always-on;
+	};
+
+	eval_ad74416h_ardz_avss: eval-ad74416h-ardz-avss {
+		compatible = "regulator-fixed";
+		regulator-name = "AVSS";
+		regulator-min-microvolt = <(-16000000)>;
+		regulator-max-microvolt = <(-16000000)>;
+		regulator-always-on;
+	};
+
+	/* ADR4525 (U2), connected to REFIO by header P44 */
+	eval_ad74416h_ardz_vref: eval-ad74416h-ardz-vref {
+		compatible = "regulator-fixed";
+		regulator-name = "ADR4525";
+		regulator-min-microvolt = <2500000>;
+		regulator-max-microvolt = <2500000>;
+		regulator-always-on;
+	};
+
+	/*
 	 * Green LEDs DS1 to DS6 on GPIO_A to GPIO_F. Disabled by default: the
 	 * LED driver configures every pin as an output at boot. With the
 	 * default jumpers the pins only drive the LEDs, but an output conflicts
@@ -85,6 +135,13 @@
 		 */
 		alert-gpios = <&arduino_header ARDUINO_HEADER_R3_D7 GPIO_ACTIVE_LOW>;
 		adc-rdy-gpios = <&arduino_header ARDUINO_HEADER_R3_D2 GPIO_ACTIVE_LOW>;
+
+		avdd-hi-supply = <&eval_ad74416h_ardz_avdd_hi>;
+		avdd-lo-supply = <&eval_ad74416h_ardz_avdd_lo>;
+		avcc-supply = <&eval_ad74416h_ardz_avcc_dvcc>;
+		dvcc-supply = <&eval_ad74416h_ardz_avcc_dvcc>;
+		avss-supply = <&eval_ad74416h_ardz_avss>;
+		refio-supply = <&eval_ad74416h_ardz_vref>;
 
 		#address-cells = <1>;
 		#size-cells = <0>;

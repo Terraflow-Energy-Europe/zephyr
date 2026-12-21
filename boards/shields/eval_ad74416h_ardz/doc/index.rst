@@ -130,6 +130,27 @@ Pin Assignments
 | SDA, SCL     | 24AA32A EEPROM at address 0x52, 10 kOhm pull-ups         |
 +--------------+----------------------------------------------------------+
 
+Supplies
+========
+
+The shield describes the flyback outputs as ``regulator-fixed`` nodes and links
+them to the AD74416H with the ``*-supply`` properties: AVDD_HI 21 V, AVDD_LO
+13 V, AVCC and DVCC 5 V, AVSS -16 V, and the ADR4525 2.5 V reference. The nodes
+only describe the board; nothing switches them. Self-tests compare the supply
+diagnostics with these voltages.
+
+DO_VDD comes from connector P32 by default (P33 pin 1 to pin 2). P32 is not
+fitted, so the shield has no ``do-vdd-supply`` and
+``SUPPLY_ALERT_STATUS.DO_VDD_ERR`` stays set. When DO_VDD is powered, from P32
+or from the AVDD_HI domain (P33 pin 2 to pin 3), describe it in the
+application overlay:
+
+.. code-block:: devicetree
+
+   &ad74416h {
+           do-vdd-supply = <&eval_ad74416h_ardz_avdd_hi>;
+   };
+
 Voltage Reference
 =================
 
@@ -141,6 +162,7 @@ enable it in the application overlay:
 
    &ad74416h {
            adi,internal-ref;
+           /delete-property/ refio-supply;
    };
 
 The internal reference drives REFIO, so never set ``adi,internal-ref`` with P44 closed: it
