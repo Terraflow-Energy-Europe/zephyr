@@ -78,6 +78,8 @@ struct ad74416h_emul_data {
 	bool adc_running;
 	struct k_mutex lock;
 	struct k_work_delayable adc_work;
+	/* SPI watchdog, restarted by every valid frame (data sheet Table 37) */
+	struct k_work_delayable wdt_work;
 	const struct emul *target;
 	struct ad74416h_emul_slew slew[NUM_CH];
 	bool adc_hang;
@@ -283,6 +285,7 @@ static void gpio_notify_all(struct ad74416h_emul_data *data)
 static void device_reset(struct ad74416h_emul_data *data)
 {
 	(void)k_work_cancel_delayable(&data->adc_work);
+	(void)k_work_cancel_delayable(&data->wdt_work);
 	for (int ch = 0; ch < NUM_CH; ch++) {
 		(void)k_work_cancel_delayable(&data->slew[ch].work);
 	}
@@ -291,6 +294,41 @@ static void device_reset(struct ad74416h_emul_data *data)
 	data->stats.resets++;
 	drive_notify_all(data);
 	gpio_notify_all(data);
+}
+
+/* SPI watchdog timeout for WDT_TIMEOUT, data sheet Table 37 */
+static uint32_t wdt_timeout_ms(uint16_t wdt_config)
+{
+	static const uint16_t ms[] = {1, 5, 10, 25, 50, 100, 250, 500, 750, 1000, 2000};
+	uint8_t code = FIELD_GET(AD74416H_WDT_TIMEOUT, wdt_config);
+
+	/* Other codes select 1000 ms */
+	return code < ARRAY_SIZE(ms) ? ms[code] : 1000;
+}
+
+/* A valid frame restarts the watchdog; a disabled watchdog stops */
+static void wdt_kick(struct ad74416h_emul_data *data)
+{
+	uint16_t wdt_config = data->regs[AD74416H_REG_WDT_CONFIG];
+
+	if ((wdt_config & AD74416H_WDT_EN) != 0) {
+		(void)k_work_reschedule(&data->wdt_work, K_MSEC(wdt_timeout_ms(wdt_config)));
+	} else {
+		(void)k_work_cancel_delayable(&data->wdt_work);
+	}
+}
+
+/* No valid frame within the timeout: the device resets and flags RESET_OCCURRED */
+static void wdt_work_handler(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct ad74416h_emul_data *data = CONTAINER_OF(dwork, struct ad74416h_emul_data, wdt_work);
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	device_reset(data);
+	data->stats.wdt_resets++;
+	alerts_update(data->target);
+	k_mutex_unlock(&data->lock);
 }
 
 /* Voltage the ADC mux selects, in nanovolts (data sheet Table 23) */
@@ -965,6 +1003,7 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 
 	if (FIELD_GET(GENMASK(5, 4), tx[0]) == cfg->dev_addr) {
 		reg_write(target, tx[1], sys_get_be16(&tx[2]));
+		wdt_kick(data);
 	}
 
 	/* GPI_DATA follows the pin, or the output in GPO mode */
@@ -1157,6 +1196,7 @@ static int ad74416h_emul_init(const struct emul *target, const struct device *pa
 	data->target = target;
 	k_mutex_init(&data->lock);
 	k_work_init_delayable(&data->adc_work, adc_work_handler);
+	k_work_init_delayable(&data->wdt_work, wdt_work_handler);
 	for (int ch = 0; ch < NUM_CH; ch++) {
 		data->slew[ch].target = target;
 		data->slew[ch].ch = ch;

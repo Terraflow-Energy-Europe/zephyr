@@ -535,6 +535,36 @@ ZTEST(ad74416h, test_status_bits)
 	zassert_equal(ad74416h_last_status(dev), BIT(3) | BIT(1));
 }
 
+ZTEST(ad74416h, test_wdt_expiry)
+{
+	const struct ad74416h_emul_stats *s = ad74416h_emul_stats_get(emul);
+	uint16_t val;
+
+	zassert_ok(ad74416h_reg_write(dev, AD74416H_REG_SCRATCH(0), 0x1234));
+
+	/* Frames inside the 50 ms timeout keep the device alive */
+	zassert_ok(ad74416h_wdt_enable(dev, 0x4));
+	for (int i = 0; i < 4; i++) {
+		k_msleep(10);
+		zassert_ok(ad74416h_reg_read(dev, AD74416H_REG_SCRATCH(0), &val));
+	}
+	zassert_equal(val, 0x1234);
+	zassert_equal(s->wdt_resets, 0);
+
+	/* Silence for longer than the timeout resets the device */
+	k_msleep(100);
+	zassert_equal(s->wdt_resets, 1);
+	zassert_equal(reg(AD74416H_REG_SCRATCH(0)), 0);
+	zassert_equal(reg(AD74416H_REG_WDT_CONFIG), 0x0009);
+	zassert_true((reg(AD74416H_REG_ALERT_STATUS) & AD74416H_ALERT_RESET_OCCURRED) != 0);
+
+	/* The reset disabled the watchdog */
+	k_msleep(100);
+	zassert_equal(s->wdt_resets, 1);
+
+	zassert_ok(ad74416h_reset(dev));
+}
+
 ZTEST(ad74416h, test_device_control)
 {
 	zassert_ok(ad74416h_wdt_enable(dev, 0x5));

@@ -30,8 +30,10 @@ struct ad74416h_emul_stats {
 	uint32_t frames;
 	/** Frames with a bad CRC or length */
 	uint32_t bad_frames;
-	/** Device resets (software keys) */
+	/** Device resets (software keys or watchdog) */
 	uint32_t resets;
+	/** Resets caused by the SPI watchdog */
+	uint32_t wdt_resets;
 	/**
 	 * Data sheet sequence violations: a function change without high
 	 * impedance in between, a function held for less than the channel
