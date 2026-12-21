@@ -49,6 +49,15 @@ LOG_MODULE_REGISTER(mfd_ad74416h_emul, CONFIG_MFD_LOG_LEVEL);
 #define CRC_POLY  0x07
 #define NUM_CH    AD74416H_NUM_CHANNELS
 
+/*
+ * The device's own timing (conversions, slew, watchdog) runs on a work queue
+ * of its own. On the system work queue it would wait behind driver work that
+ * blocks on the driver lock, such as alert handling, while the driver holds
+ * that lock waiting for the emulated device.
+ */
+K_THREAD_STACK_DEFINE(ad74416h_emul_wq_stack, CONFIG_EMUL_AD74416H_WORKQ_STACK_SIZE);
+static struct k_work_q ad74416h_emul_wq;
+
 struct ad74416h_emul_cfg {
 	uint8_t dev_addr;
 	struct gpio_dt_spec alert_gpio;
@@ -312,7 +321,8 @@ static void wdt_kick(struct ad74416h_emul_data *data)
 	uint16_t wdt_config = data->regs[AD74416H_REG_WDT_CONFIG];
 
 	if ((wdt_config & AD74416H_WDT_EN) != 0) {
-		(void)k_work_reschedule(&data->wdt_work, K_MSEC(wdt_timeout_ms(wdt_config)));
+		(void)k_work_reschedule_for_queue(&ad74416h_emul_wq, &data->wdt_work,
+						  K_MSEC(wdt_timeout_ms(wdt_config)));
 	} else {
 		(void)k_work_cancel_delayable(&data->wdt_work);
 	}
@@ -615,7 +625,8 @@ static void adc_work_handler(struct k_work *work)
 	adc_rdy_set(target, true);
 
 	if (FIELD_GET(AD74416H_CONV_SEQ, ctrl) == AD74416H_CONV_SEQ_CONTINUOUS) {
-		k_work_schedule(&data->adc_work, K_USEC(sequence_us(data, ctrl, false)));
+		k_work_schedule_for_queue(&ad74416h_emul_wq, &data->adc_work,
+					  K_USEC(sequence_us(data, ctrl, false)));
 	} else {
 		r[AD74416H_REG_LIVE_STATUS] &= ~AD74416H_LIVE_ADC_BUSY;
 	}
@@ -645,8 +656,8 @@ static void adc_sequence(const struct emul *target, uint16_t ctrl)
 
 	if (data->timing) {
 		r[AD74416H_REG_LIVE_STATUS] |= AD74416H_LIVE_ADC_BUSY;
-		k_work_reschedule(&data->adc_work,
-				  K_USEC(sequence_us(data, ctrl, !data->adc_running)));
+		k_work_reschedule_for_queue(&ad74416h_emul_wq, &data->adc_work,
+					    K_USEC(sequence_us(data, ctrl, !data->adc_running)));
 		data->adc_running = true;
 		return;
 	}
@@ -703,8 +714,9 @@ static void slew_work_handler(struct k_work *work)
 	}
 
 	if (r[AD74416H_REG_DAC_ACTIVE(ch)] != r[AD74416H_REG_DAC_CODE(ch)]) {
-		k_work_schedule(&slew->work,
-				K_NSEC(slew_period_ns[FIELD_GET(AD74416H_OUT_SLEW_LIN_RATE, out)]));
+		k_work_schedule_for_queue(
+			&ad74416h_emul_wq, &slew->work,
+			K_NSEC(slew_period_ns[FIELD_GET(AD74416H_OUT_SLEW_LIN_RATE, out)]));
 	}
 
 out:
@@ -717,8 +729,9 @@ static void slew_start(struct ad74416h_emul_data *data, int ch)
 	uint16_t out = data->regs[AD74416H_REG_OUTPUT_CONFIG(ch)];
 
 	slew->last_ns = now_ns();
-	k_work_reschedule(&slew->work,
-			  K_NSEC(slew_period_ns[FIELD_GET(AD74416H_OUT_SLEW_LIN_RATE, out)]));
+	k_work_reschedule_for_queue(
+		&ad74416h_emul_wq, &slew->work,
+		K_NSEC(slew_period_ns[FIELD_GET(AD74416H_OUT_SLEW_LIN_RATE, out)]));
 }
 
 static void hart_write(struct ad74416h_emul_data *data, int ch, uint8_t base, uint16_t val)
@@ -1190,8 +1203,18 @@ void ad74416h_emul_stats_clear(const struct emul *target)
 static int ad74416h_emul_init(const struct emul *target, const struct device *parent)
 {
 	struct ad74416h_emul_data *data = target->data;
+	static bool wq_started;
 
 	ARG_UNUSED(parent);
+
+	if (!wq_started) {
+		const struct k_work_queue_config wq_cfg = {.name = "ad74416h_emul"};
+
+		k_work_queue_start(&ad74416h_emul_wq, ad74416h_emul_wq_stack,
+				   K_THREAD_STACK_SIZEOF(ad74416h_emul_wq_stack),
+				   K_HIGHEST_APPLICATION_THREAD_PRIO, &wq_cfg);
+		wq_started = true;
+	}
 
 	data->target = target;
 	k_mutex_init(&data->lock);
