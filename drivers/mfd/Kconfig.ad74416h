@@ -24,4 +24,12 @@ config EMUL_AD74416H
 	  Register-level emulator of the AD74416H on an emulated SPI bus, used
 	  by tests/drivers/mfd/ad74416h.
 
+config EMUL_AD74416H_WORKQ_STACK_SIZE
+	int "AD74416H emulator work queue stack size"
+	default 1024
+	depends on EMUL_AD74416H
+	help
+	  Stack of the work queue that runs the emulated conversion, slew
+	  and watchdog timing.
+
 endif # MFD_AD74416H

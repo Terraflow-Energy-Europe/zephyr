@@ -108,6 +108,41 @@ properties:
       Diagnostic conversion rate (AD74416H_DIAG_RATE_*). The default is the power-on reset value of
       the register field.
 
+  avdd-hi-supply:
+    type: phandle
+    description: |
+      Regulator that powers AVDD_HI. The driver does not control the supplies; these properties
+      describe the board, so that applications and self-tests can compare the supply diagnostics
+      with the nominal voltage (regulator-min-microvolt and regulator-max-microvolt).
+
+  avdd-lo-supply:
+    type: phandle
+    description: |
+      Regulator that powers AVDD_LO. Leave it out when AVDD_LO is tied to AVDD_HI.
+
+  avcc-supply:
+    type: phandle
+    description: Regulator that powers AVCC.
+
+  dvcc-supply:
+    type: phandle
+    description: Regulator that powers DVCC.
+
+  avss-supply:
+    type: phandle
+    description: Regulator that powers AVSS. Its voltages are negative.
+
+  do-vdd-supply:
+    type: phandle
+    description: |
+      Regulator that powers DO_VDD, the digital output supply. Leave it out when DO_VDD is not
+      powered: SUPPLY_ALERT_STATUS.DO_VDD_ERR is then expected to be set.
+
+  refio-supply:
+    type: phandle
+    description: |
+      External 2.5 V reference that drives REFIO. Leave it out with adi,internal-ref.
+
 child-binding:
   description: |
     Configuration of one channel, as a channel@N node directly under the
