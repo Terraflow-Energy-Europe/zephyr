@@ -1,0 +1,3 @@
+* I/OP_B through 10 kohm to I/OP_A, with 100 uF from I/OP_A to I/ON
+R1 iop_b iop_a 10k
+C1 iop_a 0 100u

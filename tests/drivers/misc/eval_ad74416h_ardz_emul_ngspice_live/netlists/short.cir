@@ -1,0 +1,2 @@
+* 1 ohm from I/OP_B to I/ON
+R1 iop_b 0 1

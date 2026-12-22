@@ -1,0 +1,52 @@
+/*
+ * Copyright (c) 2026 Terraflow Energy Europe
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Arduino R3 header on native_sim, so Arduino shields with emulators can be
+ * built and run on the host. Put this shield before the Arduino shield it
+ * serves:
+ *
+ *   --shield native_sim_arduino --shield <arduino shield>
+ *
+ * A0 to A5 and D0 to D15 are pins 8 to 29 of the emulated GPIO controller.
+ * Pin 0 is left to the board's LED. The SPI and I2C buses are the emulated
+ * controllers, so a shield device works when it has an emulator.
+ */
+
+#include <zephyr/dt-bindings/gpio/arduino-header-r3.h>
+
+/ {
+	arduino_header: connector {
+		compatible = "arduino-header-r3";
+		#gpio-cells = <2>;
+		gpio-map-mask = <0xffffffff 0xffffffc0>;
+		gpio-map-pass-thru = <0 0x3f>;
+		gpio-map = <ARDUINO_HEADER_R3_A0 0 &gpio0 8 0>,
+			   <ARDUINO_HEADER_R3_A1 0 &gpio0 9 0>,
+			   <ARDUINO_HEADER_R3_A2 0 &gpio0 10 0>,
+			   <ARDUINO_HEADER_R3_A3 0 &gpio0 11 0>,
+			   <ARDUINO_HEADER_R3_A4 0 &gpio0 12 0>,
+			   <ARDUINO_HEADER_R3_A5 0 &gpio0 13 0>,
+			   <ARDUINO_HEADER_R3_D0 0 &gpio0 14 0>,
+			   <ARDUINO_HEADER_R3_D1 0 &gpio0 15 0>,
+			   <ARDUINO_HEADER_R3_D2 0 &gpio0 16 0>,
+			   <ARDUINO_HEADER_R3_D3 0 &gpio0 17 0>,
+			   <ARDUINO_HEADER_R3_D4 0 &gpio0 18 0>,
+			   <ARDUINO_HEADER_R3_D5 0 &gpio0 19 0>,
+			   <ARDUINO_HEADER_R3_D6 0 &gpio0 20 0>,
+			   <ARDUINO_HEADER_R3_D7 0 &gpio0 21 0>,
+			   <ARDUINO_HEADER_R3_D8 0 &gpio0 22 0>,
+			   <ARDUINO_HEADER_R3_D9 0 &gpio0 23 0>,
+			   <ARDUINO_HEADER_R3_D10 0 &gpio0 24 0>,
+			   <ARDUINO_HEADER_R3_D11 0 &gpio0 25 0>,
+			   <ARDUINO_HEADER_R3_D12 0 &gpio0 26 0>,
+			   <ARDUINO_HEADER_R3_D13 0 &gpio0 27 0>,
+			   <ARDUINO_HEADER_R3_D14 0 &gpio0 28 0>,
+			   <ARDUINO_HEADER_R3_D15 0 &gpio0 29 0>;
+	};
+};
+
+arduino_spi: &spi0 {};
+
+arduino_i2c: &i2c0 {};
