@@ -12,6 +12,7 @@
 #ifndef ZEPHYR_DRIVERS_MISC_EVAL_AD74416H_ARDZ_EMUL_PRIV_H_
 #define ZEPHYR_DRIVERS_MISC_EVAL_AD74416H_ARDZ_EMUL_PRIV_H_
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -29,6 +30,29 @@
 /* Circuit nodes, then one unknown per channel for the VIOUT output voltage */
 #define NUM_NODES (NUM_CH * EVAL_EMUL_NODE_COUNT)
 #define NUM_VARS  (NUM_NODES + NUM_CH)
+
+/* Board and device constants */
+#define RSENSE_OHM       12.0
+#define R_WIRE_OHM       0.001
+#define R_LEAK_OHM       100e6
+#define R_SENSE_IN_OHM   10e6
+#define R_VIN_OHM        1e6
+#define R_DIN_OHM        1e6
+/* Output stage resistance from VIOUT to SENSEHF */
+#define R_OUT_OHM        0.1
+/* Externally powered current input: 80 ohm including RSENSE */
+#define R_IIN_EXT_OHM    68.0
+/* Loop powered current input: 120 ohm including RSENSE */
+#define R_IIN_LOOP_OHM   108.0
+#define VOUT_HEADROOM_V  1.0
+#define AVSS_V           (-15.0)
+#define AVCC_UV          5000000
+#define DVCC_UV          3300000
+#define LDO1V8_UV        1800000
+#define LVIN_UV          1000000
+/* Conversions without a reference read full scale */
+#define NO_REF_V         100.0
+#define SOLVE_ITERATIONS 4
 
 struct eval_wire {
 	bool used;
@@ -118,10 +142,24 @@ struct eval_emul_data {
 	int32_t rec_vhigh_uv;
 	uint32_t rec_trise_ns;
 #endif
+#ifdef CONFIG_EVAL_AD74416H_ARDZ_EMUL_NGSPICE
+	struct {
+		bool loaded;
+		/* The analysis stopped with an error */
+		bool failed;
+		/* Emulated time of the analysis' time 0 */
+		int64_t t0_ns;
+		/* ngspice vectors of the channel nodes */
+		int vec[NUM_CH][EVAL_EMUL_NODE_COUNT];
+	} spice;
+#endif
 };
 
 /* Give the AD74416H the level on each GPIO_x line. Call without the lock. */
 void eval_emul_gpio_apply(const struct device *dev);
+
+/* ISP_x to I/OP_x link of each channel */
+extern const enum eval_emul_jumper eval_emul_isp_links[NUM_CH];
 
 /* Emulated time in nanoseconds */
 static inline int64_t eval_emul_now_ns(void)
@@ -189,6 +227,58 @@ static inline bool eval_wave_source(struct eval_emul_data *data, uint8_t ch,
 	ARG_UNUSED(term);
 	ARG_UNUSED(value);
 	return false;
+}
+#endif
+#ifdef CONFIG_EVAL_AD74416H_ARDZ_EMUL_NGSPICE
+/*
+ * Live co-simulation. Call these with the lock held. While a netlist is
+ * loaded, ngspice gives the node voltages instead of the network solver.
+ */
+void eval_spice_init(const struct device *dev);
+static inline bool eval_spice_active(const struct eval_emul_data *data)
+{
+	return data->spice.loaded;
+}
+/*
+ * Advance to now with the drive ngspice has, then give it the board's drive.
+ * Call after changing the drive.
+ */
+int eval_spice_update(const struct device *dev);
+/* Advance to now and get a node voltage in volts */
+int eval_spice_node(const struct device *dev, uint8_t ch, enum eval_emul_node node, double *v);
+/* Stop the co-simulation */
+void eval_spice_stop(const struct device *dev);
+#else
+static inline void eval_spice_init(const struct device *dev)
+{
+	ARG_UNUSED(dev);
+}
+
+static inline bool eval_spice_active(const struct eval_emul_data *data)
+{
+	ARG_UNUSED(data);
+	return false;
+}
+
+static inline int eval_spice_update(const struct device *dev)
+{
+	ARG_UNUSED(dev);
+	return 0;
+}
+
+static inline int eval_spice_node(const struct device *dev, uint8_t ch, enum eval_emul_node node,
+				  double *v)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(ch);
+	ARG_UNUSED(node);
+	ARG_UNUSED(v);
+	return -ENOTSUP;
+}
+
+static inline void eval_spice_stop(const struct device *dev)
+{
+	ARG_UNUSED(dev);
 }
 #endif
 

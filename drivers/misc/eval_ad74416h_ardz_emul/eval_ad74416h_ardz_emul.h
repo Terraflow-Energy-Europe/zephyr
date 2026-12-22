@@ -368,6 +368,73 @@ int eval_emul_rec_write(const struct device *dev, const char *prefix, uint8_t wh
 
 /** @} */
 
+/**
+ * @name Live SPICE co-simulation
+ *
+ * ngspice simulates a netlist on the terminals in step with the emulated
+ * time, so a circuit with capacitors, inductors or non-linear parts reacts to
+ * what the application drives, and the application measures the result.
+ * libngspice is loaded from the host when a netlist is loaded.
+ *
+ * The netlist connects to the nodes hf_a to hf_d (SENSEHF), iop_a to iop_d
+ * (I/OP, SENSELF), isp_a to isp_d, isn_a to isn_d and gpio_a to gpio_f, with
+ * I/ON at ground (0). The board's RSENSE, sense inputs, ISP_x links, the
+ * output stages and the GPIO_x drivers are added around it. While it is
+ * loaded, loads, wires, the ISP_x link jumpers and terminal waveforms cannot
+ * be changed.
+ * @{
+ */
+
+/**
+ * @brief Simulate a netlist from now on.
+ *
+ * Replaces a netlist already loaded, starting again at its operating point.
+ *
+ * @param netlist Host file with the netlist, without a title line
+ * @param ibis    Host IBIS file with the AD74416H GPIO_x models, or NULL for
+ *                a Thevenin driver
+ *
+ * @retval -ENOTSUP if libngspice cannot be loaded
+ * @retval -ENOENT if the netlist cannot be read
+ * @retval -EINVAL if the IBIS file has no GPIO_x output models
+ * @retval -EBUSY if loads, wires or terminal waveforms are set, or another
+ *         board has a netlist loaded
+ * @retval -EIO if ngspice rejects the circuit or finds no operating point
+ */
+int eval_emul_spice_load(const struct device *dev, const char *netlist, const char *ibis);
+
+/** Stop simulating the netlist and return to the network solver. */
+void eval_emul_spice_unload(const struct device *dev);
+
+/**
+ * @brief Value of an ngspice vector now.
+ *
+ * @param name Node, such as "iop_a" or "v(iop_a)", or the current through a
+ *             voltage source, such as "i(v1)" or "v1#branch"
+ *
+ * @retval -ENODEV if no netlist is loaded
+ * @retval -ENOENT if there is no such vector
+ * @retval -EIO if the analysis stopped
+ */
+int eval_emul_spice_vec(const struct device *dev, const char *name, double *value);
+
+struct eval_emul_spice_status {
+	bool loaded;
+	/** The analysis stopped with an error */
+	bool failed;
+	/** Simulated time, seconds since the load */
+	double time_s;
+	/** Time points ngspice accepted */
+	long points;
+	/** Last error from ngspice or the load, or "" */
+	const char *error;
+};
+
+/** Advance the analysis to now and get its state. */
+void eval_emul_spice_status(const struct device *dev, struct eval_emul_spice_status *status);
+
+/** @} */
+
 #ifdef __cplusplus
 }
 #endif

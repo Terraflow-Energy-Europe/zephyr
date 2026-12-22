@@ -1,0 +1,3 @@
+* 1 kohm from GPIO_A and GPIO_E to ground
+R1 gpio_a 0 1k
+R2 gpio_e 0 1k

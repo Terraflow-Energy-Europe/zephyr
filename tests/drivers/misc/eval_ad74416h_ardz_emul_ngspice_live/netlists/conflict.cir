@@ -1,0 +1,3 @@
+* Two voltage sources in parallel: no operating point
+V1 iop_a 0 1
+V2 iop_a 0 2

@@ -383,6 +383,11 @@ int eval_emul_wave_load(const struct device *dev, const struct eval_emul_wave_ta
 
 	/* Take the target's slot, or a free one */
 	k_mutex_lock(&data->lock, K_FOREVER);
+	if (is_source(target->kind) && eval_spice_active(data)) {
+		/* The netlist describes what is on the terminals */
+		k_mutex_unlock(&data->lock);
+		return -EBUSY;
+	}
 	w = wave_find(data, target);
 	if (w == NULL) {
 		ARRAY_FOR_EACH_PTR(data->waves, free_w) {

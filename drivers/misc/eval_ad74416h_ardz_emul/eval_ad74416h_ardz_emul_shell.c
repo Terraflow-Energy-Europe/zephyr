@@ -13,6 +13,7 @@
  */
 
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -617,6 +618,88 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD_ARG(stop, NULL, "Stop and remove a waveform: stop <target>", cmd_wave_stop, 2,
 		      0),
 	SHELL_SUBCMD_SET_END);
+#ifdef CONFIG_EVAL_AD74416H_ARDZ_EMUL_NGSPICE
+/* A value with six decimals, without floating point printf support */
+static void print_value(const struct shell *sh, const char *name, double value)
+{
+	long long u = llround(value * 1e6);
+	unsigned long long mag = u < 0 ? -u : u;
+
+	shell_print(sh, "%s=%s%llu.%06llu", name, u < 0 ? "-" : "", mag / 1000000, mag % 1000000);
+}
+
+static int cmd_spice_load(const struct shell *sh, size_t argc, char **argv)
+{
+	int ret = eval_emul_spice_load(board, argv[1], argc > 2 ? argv[2] : NULL);
+
+	if (ret == -ENOTSUP) {
+		shell_error(sh, "libngspice is not installed");
+	} else if (ret < 0) {
+		struct eval_emul_spice_status status;
+
+		eval_emul_spice_status(board, &status);
+		shell_error(sh, "Load failed: %d %s", ret, status.error);
+	}
+
+	return ret;
+}
+
+static int cmd_spice_unload(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(sh);
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	eval_emul_spice_unload(board);
+	return 0;
+}
+
+static int cmd_spice_status(const struct shell *sh, size_t argc, char **argv)
+{
+	struct eval_emul_spice_status status;
+
+	ARG_UNUSED(argc);
+	ARG_UNUSED(argv);
+
+	eval_emul_spice_status(board, &status);
+	shell_print(sh, "loaded=%d failed=%d points=%ld", status.loaded, status.failed,
+		    status.points);
+	print_value(sh, "time_s", status.time_s);
+	if (status.error[0] != '\0') {
+		shell_print(sh, "error=%s", status.error);
+	}
+
+	return 0;
+}
+
+static int cmd_spice_probe(const struct shell *sh, size_t argc, char **argv)
+{
+	for (size_t i = 1; i < argc; i++) {
+		double value;
+		int ret = eval_emul_spice_vec(board, argv[i], &value);
+
+		if (ret < 0) {
+			shell_error(sh, "%s: %d", argv[i], ret);
+			return ret;
+		}
+		print_value(sh, argv[i], value);
+	}
+
+	return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(
+	eval_spice_cmds,
+	SHELL_CMD_ARG(load, NULL,
+		      "Simulate a netlist on the terminals with ngspice: load <netlist> [ibis]",
+		      cmd_spice_load, 2, 1),
+	SHELL_CMD_ARG(unload, NULL, "Stop simulating the netlist", cmd_spice_unload, 1, 0),
+	SHELL_CMD_ARG(status, NULL, "Simulation state", cmd_spice_status, 1, 0),
+	SHELL_CMD_ARG(probe, NULL, "Vector values now: probe <iop_a|v(n)|i(vsrc)>...",
+		      cmd_spice_probe, 2, 8),
+	SHELL_SUBCMD_SET_END);
+#endif /* CONFIG_EVAL_AD74416H_ARDZ_EMUL_NGSPICE */
+
 #endif /* CONFIG_EVAL_AD74416H_ARDZ_EMUL_SPICE */
 
 static int cmd_stats(const struct shell *sh, size_t argc, char **argv)
@@ -664,15 +747,14 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 		      "Load from a terminal to ground: load <a-d> <op|isp|isn> "
 		      "<open | short | r <ohm> | v <volt> [rser] | i <amp>>",
 		      cmd_load, 4, 2),
-	SHELL_CMD_ARG(wire, NULL, "Connect terminals: wire <ch>.<term> <ch>.<term> [ohm]",
-		      cmd_wire, 3, 1),
+	SHELL_CMD_ARG(wire, NULL, "Connect terminals: wire <ch>.<term> <ch>.<term> [ohm]", cmd_wire,
+		      3, 1),
 	SHELL_CMD_ARG(unwire, NULL, "Disconnect terminals: unwire <ch>.<term> <ch>.<term>",
 		      cmd_unwire, 3, 0),
 	SHELL_CMD(gpio, &eval_gpio_cmds, "GPIO_A to GPIO_F lines", NULL),
 	SHELL_CMD_ARG(led, NULL, "LEDs DS1 to DS9", cmd_led, 1, 0),
 	SHELL_CMD(jumper, &eval_jumper_cmds, "Jumpers", NULL),
-	SHELL_CMD_ARG(supply, NULL, "Supply on P54: supply [on [volt] | off]", cmd_supply, 1,
-		      2),
+	SHELL_CMD_ARG(supply, NULL, "Supply on P54: supply [on [volt] | off]", cmd_supply, 1, 2),
 	SHELL_CMD_ARG(temp, NULL, "Die temperature: temp <mdegC>", cmd_temp, 2, 0),
 	SHELL_CMD_ARG(node, NULL, "Node voltage: node <a-d> <hf|lf|isp|isn>", cmd_node, 3, 0),
 	SHELL_CMD_ARG(current, NULL, "Current out through RSENSE: current <a-d>", cmd_current, 2,
@@ -680,9 +762,13 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	IF_ENABLED(CONFIG_EVAL_AD74416H_ARDZ_EMUL_SPICE,
 		   (SHELL_CMD(wave, &eval_wave_cmds, "SPICE waveforms", NULL),
 		    SHELL_CMD(rec, &eval_rec_cmds, "Record outputs as SPICE sources", NULL),))
-	SHELL_CMD_ARG(stats, NULL, "Statistics", cmd_stats, 1, 0),
-	SHELL_CMD_ARG(reset, NULL, "Back to the devicetree state", cmd_reset, 1, 0),
-	SHELL_SUBCMD_SET_END);
+			    IF_ENABLED(CONFIG_EVAL_AD74416H_ARDZ_EMUL_NGSPICE,
+		   (SHELL_CMD(spice, &eval_spice_cmds, "Live ngspice co-simulation", NULL),))
+					       SHELL_CMD_ARG(stats, NULL, "Statistics", cmd_stats,
+							     1, 0),
+				       SHELL_CMD_ARG(reset, NULL, "Back to the devicetree state",
+						     cmd_reset, 1, 0),
+				       SHELL_SUBCMD_SET_END);
 
 SHELL_SUBCMD_SET_CREATE(emul_cmds, (emul));
 SHELL_SUBCMD_ADD((emul), eval, &eval_cmds, "EVAL-AD74416H-ARDZ board emulator", NULL, 1, 0);
