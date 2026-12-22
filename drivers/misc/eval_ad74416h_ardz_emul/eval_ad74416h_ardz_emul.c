@@ -12,7 +12,9 @@
  * (ISN), with the 12 ohm RSENSE between SENSEHF and SENSELF and I/ON at the
  * field ground. The AD74416H drives SENSEHF according to the channel function.
  * Loads from terminals to ground and wires between terminals complete the
- * network, which is solved by nodal analysis at each conversion.
+ * network, which is solved by nodal analysis at each conversion. With a
+ * netlist loaded, ngspice simulates the network over time instead
+ * (eval_ad74416h_ardz_emul_ngspice.c).
  *
  * The board also models its jumpers (user guide UG-2153, Table 1), the GPIO_x
  * lines and the LEDs on them, the 24 V supply and the reference.
@@ -52,29 +54,6 @@ BUILD_ASSERT(CONFIG_EVAL_AD74416H_ARDZ_EMUL_DEVICE_INIT_PRIORITY > CONFIG_MFD_IN
 #define NODE(ch, n) ((ch) * EVAL_EMUL_NODE_COUNT + (n))
 #define VIOUT(ch)   (NUM_NODES + (ch))
 
-/* Board and device constants */
-#define RSENSE_OHM       12.0
-#define R_WIRE_OHM       0.001
-#define R_LEAK_OHM       100e6
-#define R_SENSE_IN_OHM   10e6
-#define R_VIN_OHM        1e6
-#define R_DIN_OHM        1e6
-/* Output stage resistance from VIOUT to SENSEHF */
-#define R_OUT_OHM        0.1
-/* Externally powered current input: 80 ohm including RSENSE */
-#define R_IIN_EXT_OHM    68.0
-/* Loop powered current input: 120 ohm including RSENSE */
-#define R_IIN_LOOP_OHM   108.0
-#define VOUT_HEADROOM_V  1.0
-#define AVSS_V           (-15.0)
-#define AVCC_UV          5000000
-#define DVCC_UV          3300000
-#define LDO1V8_UV        1800000
-#define LVIN_UV          1000000
-/* Conversions without a reference read full scale */
-#define NO_REF_V         100.0
-#define SOLVE_ITERATIONS 4
-
 enum out_mode {
 	/* VOUT: VIOUT regulates the sense node to the set point */
 	OUT_REGULATE,
@@ -101,8 +80,11 @@ static const char *const jumper_names[EVAL_EMUL_JUMPER_COUNT] = {
 };
 
 /* ISP_x to I/OP_x links */
-static const enum eval_emul_jumper isp_links[NUM_CH] = {
-	EVAL_EMUL_P46, EVAL_EMUL_P48, EVAL_EMUL_P50, EVAL_EMUL_P52,
+const enum eval_emul_jumper eval_emul_isp_links[NUM_CH] = {
+	EVAL_EMUL_P46,
+	EVAL_EMUL_P48,
+	EVAL_EMUL_P50,
+	EVAL_EMUL_P52,
 };
 
 const char *eval_emul_jumper_name(enum eval_emul_jumper jumper)
@@ -355,7 +337,7 @@ static int solve_once(const struct eval_emul_cfg *cfg, struct eval_emul_data *da
 		stamp_g(&m, NODE(ch, EVAL_EMUL_NODE_HF), lf, 1.0 / RSENSE_OHM);
 		stamp_g(&m, isp, -1, 1.0 / R_SENSE_IN_OHM);
 		stamp_g(&m, isn, -1, 1.0 / R_SENSE_IN_OHM);
-		if (closed(data, isp_links[ch])) {
+		if (closed(data, eval_emul_isp_links[ch])) {
 			stamp_g(&m, isp, lf, 1.0 / R_WIRE_OHM);
 		}
 		for (int t = 0; t < EVAL_EMUL_TERM_COUNT; t++) {
@@ -478,7 +460,18 @@ static int afe_pins_get(void *ctx, uint8_t ch, const struct ad74416h_emul_drive 
 		goto out;
 	}
 
-	ret = solve(cfg, data);
+	if (eval_spice_active(data)) {
+		double v[EVAL_EMUL_NODE_COUNT];
+
+		for (int n = 0; n < EVAL_EMUL_NODE_COUNT && ret == 0; n++) {
+			ret = eval_spice_node(dev, ch, n, &v[n]);
+		}
+		for (int n = 0; n < EVAL_EMUL_NODE_COUNT && ret == 0; n++) {
+			data->v[NODE(ch, n)] = v[n];
+		}
+	} else {
+		ret = solve(cfg, data);
+	}
 	if (ret == 0) {
 		pins->sensehf_nv = llround(data->v[NODE(ch, EVAL_EMUL_NODE_HF)] * 1e9);
 		pins->senself_nv = llround(data->v[NODE(ch, EVAL_EMUL_NODE_LF)] * 1e9);
@@ -535,15 +528,22 @@ static int afe_diag_get(void *ctx, uint8_t diag, uint8_t ch, int64_t *value)
 		*value = LVIN_UV;
 		break;
 	case AD74416H_DIAG_VSENSEP:
-	case AD74416H_DIAG_VSENSEN:
-		ret = solve(cfg, data);
-		if (ret == 0) {
-			int node = NODE(ch, diag == AD74416H_DIAG_VSENSEP ? EVAL_EMUL_NODE_ISP
-									  : EVAL_EMUL_NODE_ISN);
+	case AD74416H_DIAG_VSENSEN: {
+		enum eval_emul_node node =
+			diag == AD74416H_DIAG_VSENSEP ? EVAL_EMUL_NODE_ISP : EVAL_EMUL_NODE_ISN;
+		double v;
 
-			*value = llround(data->v[node] * 1e6);
+		if (eval_spice_active(data)) {
+			ret = eval_spice_node(dev, ch, node, &v);
+		} else {
+			ret = solve(cfg, data);
+			v = data->v[NODE(ch, node)];
+		}
+		if (ret == 0) {
+			*value = llround(v * 1e6);
 		}
 		break;
+	}
 	default:
 		ret = -ENOTSUP;
 		break;
@@ -561,6 +561,8 @@ static void afe_drive_changed(void *ctx, uint8_t ch, const struct ad74416h_emul_
 
 	k_mutex_lock(&data->lock, K_FOREVER);
 	data->drive[ch] = *drive;
+	/* The co-simulation reaches now with the drive it had, then takes this one */
+	(void)eval_spice_update(dev);
 	eval_rec_drive(data, ch, drive);
 	k_mutex_unlock(&data->lock);
 }
@@ -615,6 +617,7 @@ static void afe_gpio_changed(void *ctx, uint8_t pin, bool level, bool driven)
 	k_mutex_lock(&data->lock, K_FOREVER);
 	data->gpio_driven[pin] = driven;
 	data->gpio_level[pin] = level;
+	(void)eval_spice_update(dev);
 	eval_rec_gpio(data, pin, level, driven);
 	k_mutex_unlock(&data->lock);
 
@@ -759,6 +762,15 @@ int eval_emul_jumper_set(const struct device *dev, enum eval_emul_jumper jumper,
 	}
 
 	k_mutex_lock(&data->lock, K_FOREVER);
+	/* The netlist was loaded with the ISP_x links as they were */
+	if (eval_spice_active(data)) {
+		ARRAY_FOR_EACH(eval_emul_isp_links, ch) {
+			if (eval_emul_isp_links[ch] == jumper && data->jumpers[jumper] != value) {
+				k_mutex_unlock(&data->lock);
+				return -EBUSY;
+			}
+		}
+	}
 	data->jumpers[jumper] = value;
 	k_mutex_unlock(&data->lock);
 
@@ -789,6 +801,10 @@ int eval_emul_load_set(const struct device *dev, uint8_t ch, enum eval_emul_term
 	}
 
 	k_mutex_lock(&data->lock, K_FOREVER);
+	if (eval_spice_active(data)) {
+		k_mutex_unlock(&data->lock);
+		return -EBUSY;
+	}
 	data->loads[ch][term] = *load;
 	k_mutex_unlock(&data->lock);
 
@@ -844,6 +860,11 @@ int eval_emul_wire(const struct device *dev, uint8_t ch_a, enum eval_emul_term t
 
 	k_mutex_lock(&data->lock, K_FOREVER);
 
+	if (eval_spice_active(data)) {
+		k_mutex_unlock(&data->lock);
+		return -EBUSY;
+	}
+
 	w = wire_find(data, a, b);
 	if (w == NULL) {
 		ARRAY_FOR_EACH_PTR(data->wires, free_w) {
@@ -875,6 +896,10 @@ int eval_emul_unwire(const struct device *dev, uint8_t ch_a, enum eval_emul_term
 	}
 
 	k_mutex_lock(&data->lock, K_FOREVER);
+	if (eval_spice_active(data)) {
+		k_mutex_unlock(&data->lock);
+		return -EBUSY;
+	}
 	w = wire_find(data, term_node(ch_a, term_a), term_node(ch_b, term_b));
 	if (w != NULL) {
 		w->used = false;
@@ -964,6 +989,11 @@ void eval_emul_supply_set(const struct device *dev, int32_t uv)
 
 	jumpers_apply(dev);
 	eval_emul_gpio_apply(dev);
+
+	/* The output compliance and loop supply follow the supply */
+	k_mutex_lock(&data->lock, K_FOREVER);
+	(void)eval_spice_update(dev);
+	k_mutex_unlock(&data->lock);
 }
 
 int32_t eval_emul_supply_get(const struct device *dev)
@@ -994,12 +1024,16 @@ int eval_emul_node_get(const struct device *dev, uint8_t ch, enum eval_emul_node
 	}
 
 	k_mutex_lock(&data->lock, K_FOREVER);
-	for (uint8_t c = 0; c < NUM_CH; c++) {
-		ad74416h_emul_drive_get(cfg->chip, c, &data->drive[c]);
-	}
-	ret = solve(cfg, data);
-	if (ret == 0) {
-		*volts = data->v[NODE(ch, node)];
+	if (eval_spice_active(data)) {
+		ret = eval_spice_node(dev, ch, node, volts);
+	} else {
+		for (uint8_t c = 0; c < NUM_CH; c++) {
+			ad74416h_emul_drive_get(cfg->chip, c, &data->drive[c]);
+		}
+		ret = solve(cfg, data);
+		if (ret == 0) {
+			*volts = data->v[NODE(ch, node)];
+		}
 	}
 	k_mutex_unlock(&data->lock);
 
@@ -1050,6 +1084,9 @@ void eval_emul_reset(const struct device *dev)
 {
 	struct eval_emul_data *data = dev->data;
 
+	k_mutex_lock(&data->lock, K_FOREVER);
+	eval_spice_stop(dev);
+	k_mutex_unlock(&data->lock);
 	eval_wave_reset(dev);
 	eval_rec_reset(dev);
 	state_defaults(dev);
@@ -1114,6 +1151,7 @@ static int eval_emul_attach(const struct device *dev)
 	ad74416h_emul_timing_set(cfg->chip, IS_ENABLED(CONFIG_EVAL_AD74416H_ARDZ_EMUL_TIMING));
 	jumpers_apply(dev);
 	eval_emul_gpio_apply(dev);
+	eval_spice_init(dev);
 
 	return 0;
 }

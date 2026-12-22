@@ -74,6 +74,23 @@ config EVAL_AD74416H_ARDZ_EMUL_REC_POINTS
 	  Each recorded DAC output and GPIO_x line keeps this many points.
 	  When full, the oldest points are dropped.
 
+config EVAL_AD74416H_ARDZ_EMUL_NGSPICE
+	bool "Live ngspice co-simulation"
+	default y
+	help
+	  Simulate a netlist on the terminals with ngspice, in step with the
+	  emulated time, instead of solving a resistive network. libngspice
+	  is loaded from the host when a netlist is loaded, so the build does
+	  not need it.
+
+config EVAL_AD74416H_ARDZ_EMUL_NGSPICE_TMAX_US
+	int "Largest ngspice time step in microseconds"
+	default 1000
+	depends on EVAL_AD74416H_ARDZ_EMUL_NGSPICE
+	help
+	  ngspice takes smaller steps where the circuit needs them. A smaller
+	  maximum follows slow waveforms more closely and takes longer.
+
 endif # EVAL_AD74416H_ARDZ_EMUL_SPICE
 
 config EVAL_AD74416H_ARDZ_EMUL_MAX_WIRES

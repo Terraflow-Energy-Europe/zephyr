@@ -278,6 +278,122 @@ To record a whole run without the shell, start the application with
 ``--eval_rec=dac_b,gpio_a:run1``; the files are written when it exits.
 ``--eval_wave=a.op=sensor.pwl`` plays a waveform from boot.
 
+Live SPICE co-simulation
+========================
+
+Waveform files only go one way. To let the circuit react to what the
+application drives, ngspice can simulate a netlist on the terminals while the
+application runs. ngspice runs a transient analysis in step with the emulated
+time: whenever the AD74416H converts or changes a channel's drive or a GPIO_x
+output, the analysis advances to that time. While it computes, the emulated
+time stands still, so runs are repeatable. A capacitor, a sensor model or an
+electrochemical cell can then be charged by channel B and measured by
+channel A, with the application deciding what to do next from the results.
+
+It needs the ngspice shared library, for example the ``libngspice`` package
+on Fedora or ``libngspice0`` on Debian and Ubuntu. The emulator loads it when a
+netlist is loaded, so the build does not need it. Without it, loading returns
+``-ENOTSUP``.
+
+The netlist connects to these nodes, with I/ON at ground (``0``):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Node
+     - Terminal
+   * - ``hf_a`` to ``hf_d``
+     - SENSEHF, the AD74416H side of RSENSE
+   * - ``iop_a`` to ``iop_d``
+     - I/OP_x, SENSELF
+   * - ``isp_a`` to ``isp_d``, ``isn_a`` to ``isn_d``
+     - ISP_x and ISN_x, VSENSEP and VSENSEN
+   * - ``gpio_a`` to ``gpio_f``
+     - The GPIO_x lines
+
+The emulator adds the board around the netlist, from the same values as its
+network solver: RSENSE, the sense inputs, the leakage, the closed ISP_x links,
+and each channel's output stage. The output stage regulates the sense node to
+the DAC voltage within the 16 mA or 8 mA current limit, sources the DAC
+current, or loads the terminal as the channel function does, and keeps
+SENSEHF within its compliance, 1 V inside AVDD_HI and AVSS. Names starting
+with ``ev`` are the emulator's own: do not use them in the netlist.
+
+The netlist is included in the deck, so it has no title line, ``.tran`` or
+``.end``. Models, subcircuits, parameters and ``.options`` work. For example,
+a 10 kohm and 100 uF RC filter on the loopback from I/OP_B to I/OP_A:
+
+.. code-block:: spice
+
+   * rc.cir
+   R1 iop_b iop_a 10k
+   C1 iop_a 0 100u
+
+The AD74416H sample drives 5 V on channel B and reads channel A once a second.
+Started with ``--eval_spice``, which loads a netlist from boot, it follows the
+capacitor charging towards 4.944 V, the 10 kohm divided against channel A's
+1 Mohm input and the 10 Mohm VSENSEP input linked by P46:
+
+.. code-block:: console
+
+   $ ./build/zephyr/zephyr.exe --eval_spice=rc.cir
+   [00:00:00.254,340] <inf> main: Channel A: 1106763 uV
+   [00:00:01.504,860] <inf> main: Channel A: 3860740 uV
+   [00:00:02.755,380] <inf> main: Channel A: 4638292 uV
+   [00:00:04.005,900] <inf> main: Channel A: 4857824 uV
+
+With the shell, ``emul eval spice`` loads and unloads netlists and reads any
+node, or the current through a voltage source as ``i(<source>)``:
+
+.. code-block:: console
+
+   uart:~$ emul eval spice probe v(iop_a)
+   v(iop_a)=4.770278
+   uart:~$ emul eval spice status
+   loaded=1 failed=0 points=3556
+   time_s=3.513770
+   uart:~$ emul eval spice unload
+   uart:~$ emul eval spice load other.cir
+
+While a netlist is loaded, loads, wires, terminal waveforms and the ISP_x link
+jumpers cannot change, and ``emul eval node`` and ``emul eval current`` read
+ngspice's nodes. Unloading it, or resetting the board, returns to the network
+solver.
+
+Without an IBIS model, a GPIO_x output drives DVCC or ground through 40 ohm
+on GPIO_A to GPIO_D and 460 ohm on GPIO_E and GPIO_F. These are the slopes of
+the typical pull-up and pull-down tables near the rails in the AD74416H IBIS
+model. To use the IBIS model's own I/V tables, download it from the
+`AD74416H product page`_ and give it after the netlist, or with
+``--eval_spice_ibis``:
+
+.. code-block:: console
+
+   uart:~$ emul eval spice load leds.cir ad74416h.ibs
+
+Each GPIO_x pin uses the model its ``[Pin]`` entry names, or the first model
+of that ``[Model Selector]``. Its typical ``[Pullup]``, ``[Pulldown]``,
+``[POWER Clamp]`` and ``[GND Clamp]`` tables become behavioural sources.
+
+The co-simulation does not model:
+
+- The output stage's own dynamics: the DAC output follows the DAC code, slewed
+  in steps when slewing is enabled, and the regulation is instantaneous.
+  HART is not modelled.
+- GPIO_x edge rates and pin capacitance (the IBIS ``[Ramp]`` and ``C_comp``),
+  and the LEDs DS1 to DS6. The AD74416H reads GPIO_x inputs from the
+  emulator, not from the netlist.
+- More than 10\ :sup:`6` s of simulated time, or more than one board at a
+  time.
+
+ngspice takes steps of at most
+:kconfig:option:`CONFIG_EVAL_AD74416H_ARDZ_EMUL_NGSPICE_TMAX_US` (1 ms), and
+1 us after the drive changes. Values are passed to the emulator as each
+step is accepted, so memory does not grow with the simulated time. For
+debugging, ``EVAL_EMUL_NGSPICE_VERBOSE=1`` prints ngspice's output,
+``EVAL_EMUL_NGSPICE_DECK=<file>`` writes the generated deck, and
+``EVAL_EMUL_NGSPICE_LIB=<path>`` loads another library.
+
 References
 **********
 
