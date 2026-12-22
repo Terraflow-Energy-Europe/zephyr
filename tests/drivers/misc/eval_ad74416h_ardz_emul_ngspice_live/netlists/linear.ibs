@@ -1,0 +1,60 @@
+|
+| Synthetic IBIS file for the board emulator tests: linear GPIO_x drivers.
+| GPIO_A to GPIO_D use the selector's first model, 50 ohm to the rails.
+| GPIO_E and GPIO_F use a 500 ohm model.
+|
+[IBIS Ver]      5.1
+[File Name]     linear.ibs
+[File Rev]      1.0
+[Source]        Written for the EVAL-AD74416H-ARDZ board emulator tests
+[Component]     AD74416H_LINEAR
+[Manufacturer]  None
+[Package]
+| variable      typ     min     max
+R_pkg           0       0       0
+L_pkg           0       0       0
+C_pkg           0       0       0
+|
+[Pin]  signal_name  model_name
+57     GPIO_A       gpio_sel
+58     GPIO_B       gpio_sel
+59     GPIO_C       gpio_sel
+60     GPIO_D       gpio_sel
+31     GPIO_E       lin500
+32     GPIO_F       lin500
+|
+[Model Selector] gpio_sel
+lin50    50 ohm
+lin500   500 ohm
+|
+[Model]    lin50
+Model_type I/O
+C_comp     1p    1p    1p
+[Voltage Range] 3.3  3.3  3.3
+[Pulldown]
+| Voltage  I(typ)  I(min)  I(max)
+-3.3       -66m    -66m    -66m
+6.6        132m    132m    132m
+[Pullup]
+| Voltage is from the pull-up reference down to the pin
+-3.3       66m     66m     66m
+6.6        -132m   -132m   -132m
+[GND Clamp]
+-3.3       0       0       0
+6.6        0       0       0
+[POWER Clamp]
+-3.3       0       0       0
+6.6        0       0       0
+|
+[Model]    lin500
+Model_type I/O
+C_comp     1p    NA    NA
+[Voltage Range] 3.3  NA   NA
+[Pulldown]
+-3.3       -6.6m   NA      NA
+6.6        13.2m   NA      NA
+[Pullup]
+-3.3       6.6m    NA      NA
+6.6        -13.2m  NA      NA
+|
+[End]

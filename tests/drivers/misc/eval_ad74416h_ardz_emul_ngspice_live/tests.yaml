@@ -1,0 +1,16 @@
+# Copyright (c) 2026 Terraflow Energy Europe
+# SPDX-License-Identifier: Apache-2.0
+
+# Runs circuits on the board emulator's terminals in ngspice, in step with the
+# emulated time. The tests skip themselves when libngspice is not installed.
+tests:
+  drivers.misc.eval_ad74416h_ardz_emul.ngspice_live:
+    tags:
+      - drivers
+      - emulation
+    platform_allow:
+      - native_sim/native/64
+    integration_platforms:
+      - native_sim/native/64
+    extra_args:
+      - SHIELD="native_sim_arduino;eval_ad74416h_ardz"
