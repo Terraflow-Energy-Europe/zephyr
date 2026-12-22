@@ -21,6 +21,7 @@
 #include <zephyr/pm/device_runtime.h>
 #include <zephyr/pm/pm.h>
 #include <zephyr/pm/policy.h>
+#include <zephyr/sys/__assert.h>
 
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(i2c_infineon, CONFIG_I2C_LOG_LEVEL);
@@ -73,7 +74,6 @@ struct ifx_cat1_i2c_data {
 	struct k_sem transfer_sem;
 	bool error;
 	bool rx_overrun;
-	uint32_t async_pending;
 	struct ifx_cat1_clock clock;
 	struct i2c_target_config *p_target_config;
 	uint8_t i2c_target_wr_byte;
@@ -136,7 +136,7 @@ static const cy_stc_scb_i2c_config_t _i2c_default_config = {
 
 typedef void (*ifx_cat1_i2c_event_callback_t)(void *callback_arg, uint32_t event);
 
-cy_rslt_t _i2c_abort_async(const struct device *dev)
+static void _i2c_abort_async(const struct device *dev)
 {
 	struct ifx_cat1_i2c_data *data = dev->data;
 	const struct ifx_cat1_i2c_config *const config = dev->config;
@@ -144,7 +144,7 @@ cy_rslt_t _i2c_abort_async(const struct device *dev)
 	uint16_t timeout_us = 10000;
 
 	if (data->pending == CAT1_I2C_PENDING_NONE) {
-		return CY_RSLT_SUCCESS;
+		return;
 	}
 
 	if (data->pending == CAT1_I2C_PENDING_RX) {
@@ -162,12 +162,10 @@ cy_rslt_t _i2c_abort_async(const struct device *dev)
 	}
 
 	if (0 == timeout_us) {
-		return CY_SCB_I2C_MASTER_MANUAL_TIMEOUT;
+		return;
 	}
 
 	data->pending = CAT1_I2C_PENDING_NONE;
-
-	return CY_RSLT_SUCCESS;
 }
 
 static void ifx_handle_target_read_event(const struct device *dev)
@@ -250,7 +248,7 @@ static void ifx_cat1_i2c_event_handler(void *callback_arg, uint32_t event)
 	const struct ifx_cat1_i2c_config *const config = dev->config;
 
 	if (((CY_SCB_I2C_MASTER_ERR_EVENT | CY_SCB_I2C_SLAVE_ERR_EVENT) & event) != 0) {
-		(void)_i2c_abort_async(dev);
+		_i2c_abort_async(dev);
 		/*
 		 * Abort does not confirm the controller went idle when it times out,
 		 * so clear the async state unconditionally. This stops the
@@ -260,9 +258,8 @@ static void ifx_cat1_i2c_event_handler(void *callback_arg, uint32_t event)
 		data->pending = CAT1_I2C_PENDING_NONE;
 		data->error = true;
 		k_sem_give(&data->transfer_sem);
-	} else if ((data->async_pending == CAT1_I2C_PENDING_TX_RX) &&
-		   ((CY_SCB_I2C_MASTER_WR_CMPLT_EVENT & event) != 0) &&
-		   (data->pending == CAT1_I2C_PENDING_TX_RX)) {
+	} else if ((data->pending == CAT1_I2C_PENDING_TX_RX) &&
+		   ((CY_SCB_I2C_MASTER_WR_CMPLT_EVENT & event) != 0)) {
 		/*
 		 * Chain the read phase only after the write phase completes. A
 		 * write to an absent target reports its address NACK through the
@@ -271,15 +268,55 @@ static void ifx_cat1_i2c_event_handler(void *callback_arg, uint32_t event)
 		 */
 		data->pending = CAT1_I2C_PENDING_RX;
 		Cy_SCB_I2C_MasterRead(config->base, &data->rx_config, &data->context);
-	} else if (((data->async_pending == CAT1_I2C_PENDING_TX_RX) &&
-		    ((CY_SCB_I2C_MASTER_RD_CMPLT_EVENT & event) != 0)) ||
-		   (data->async_pending != CAT1_I2C_PENDING_TX_RX)) {
+	} else if (((data->pending == CAT1_I2C_PENDING_TX) &&
+		    ((CY_SCB_I2C_MASTER_WR_CMPLT_EVENT & event) != 0)) ||
+		   ((data->pending == CAT1_I2C_PENDING_RX) &&
+		    ((CY_SCB_I2C_MASTER_RD_CMPLT_EVENT & event) != 0))) {
+		/*
+		 * With a target registered, this handler also receives target
+		 * events, which say nothing about the controller transfer.
+		 * Ending the transfer on one of them, or on any event other than
+		 * the completion of the phase in progress, would return to the
+		 * caller before its transfer completes.
+		 *
+		 * When the transfer does end, clear the state before giving
+		 * transfer_sem: the caller can start its next transfer as soon
+		 * as this interrupt handler returns, and that transfer requires
+		 * an idle controller.
+		 */
+		data->pending = CAT1_I2C_PENDING_NONE;
 		k_sem_give(&data->transfer_sem);
+	} else {
+		/* Not a terminal event for the phase in progress. */
 	}
 
 	if (data->p_target_config != NULL) {
 		ifx_handle_target_events(dev, event);
 	}
+}
+
+/**
+ * @brief Arm a registered target's receive buffer and events.
+ *
+ * A target acknowledges a write only while its receive buffer is armed, and
+ * its events reach the handler only while they are set in irq_cause.  Call
+ * this after anything that resets the SCB or its PDL context.  Does nothing
+ * when no target is registered.
+ *
+ * @param[in] dev I2C device instance.
+ */
+static void ifx_cat1_i2c_target_arm(const struct device *dev)
+{
+	struct ifx_cat1_i2c_data *data = dev->data;
+	const struct ifx_cat1_i2c_config *const config = dev->config;
+
+	if (data->p_target_config == NULL) {
+		return;
+	}
+
+	Cy_SCB_I2C_SlaveConfigWriteBuf(config->base, (uint8_t *)data->target_wr_buffer,
+				       CONFIG_I2C_INFINEON_CAT1_TARGET_BUF, &data->context);
+	data->irq_cause |= I2C_CAT1_TARGET_EVENTS_MASK;
 }
 
 void ifx_cat1_i2c_register_callback(const struct device *dev,
@@ -773,7 +810,6 @@ static bool ifx_cat1_i2c_read_run_continues(struct i2c_msg *msg, uint8_t num_msg
  *                   emitting neither a START nor an address.
  *
  * @retval 0 Submitted.
- * @retval -EIO A transfer is still in flight.
  * @retval -EIO Neither buffer was supplied.
  */
 static int _i2c_controller_transfer_async(const struct device *dev, uint16_t address,
@@ -783,6 +819,15 @@ static int _i2c_controller_transfer_async(const struct device *dev, uint16_t add
 	struct ifx_cat1_i2c_data *data = dev->data;
 	const struct ifx_cat1_i2c_config *const config = dev->config;
 
+	/*
+	 * Writing the descriptors below during a transfer would corrupt it.
+	 * To prevent this, the caller holds operation_sem and the event
+	 * handler clears the state before giving transfer_sem.  The
+	 * assertion catches a change that breaks either.
+	 */
+	__ASSERT(data->pending == CAT1_I2C_PENDING_NONE,
+		 "I2C transfer started while async state %u was still set", data->pending);
+
 	data->rx_config.slaveAddress = (uint8_t)address;
 	data->tx_config.slaveAddress = (uint8_t)address;
 
@@ -791,10 +836,6 @@ static int _i2c_controller_transfer_async(const struct device *dev, uint16_t add
 
 	data->tx_config.buffer = (void *)tx;
 	data->tx_config.bufferSize = tx_size;
-
-	if (data->pending != CAT1_I2C_PENDING_NONE) {
-		return -EIO;
-	}
 
 	if (tx_size) {
 		data->pending = (rx_size) ? CAT1_I2C_PENDING_TX_RX : CAT1_I2C_PENDING_TX;
@@ -898,7 +939,6 @@ static int ifx_cat1_i2c_transfer(const struct device *dev, struct i2c_msg *msg, 
 		if ((msg[i].flags & I2C_MSG_READ) != 0) {
 			rx_msg = &msg[i];
 			hold_bus = ifx_cat1_i2c_read_run_continues(msg, num_msgs, i);
-			data->async_pending = CAT1_I2C_PENDING_RX;
 		} else {
 			tx_msg = &msg[i];
 
@@ -906,12 +946,17 @@ static int ifx_cat1_i2c_transfer(const struct device *dev, struct i2c_msg *msg, 
 				rx_msg = &msg[i + 1];
 				i++;
 				hold_bus = ifx_cat1_i2c_read_run_continues(msg, num_msgs, i);
-				data->async_pending = CAT1_I2C_PENDING_TX_RX;
 			} else {
 				hold_bus = ifx_cat1_i2c_write_run_continues(msg, num_msgs, i);
-				data->async_pending = CAT1_I2C_PENDING_TX;
 			}
 		}
+
+		/*
+		 * A count left on transfer_sem by an earlier event would end the
+		 * wait below before this transfer completes.  Resetting here is
+		 * safe: no transfer is running, so no real completion is lost.
+		 */
+		k_sem_reset(&data->transfer_sem);
 
 		/* Initiate controller write and read transfer using tx_buff and rx_buff
 		 * respectively
@@ -945,21 +990,26 @@ static int ifx_cat1_i2c_transfer(const struct device *dev, struct i2c_msg *msg, 
 		 */
 		ret = k_sem_take(&data->transfer_sem, config->transfer_timeout);
 		if (ret != 0) {
-			cy_rslt_t abort_status;
-
-			/* The transfer did not complete in time, for example a
-			 * target holding the bus low. Abort the async operation,
-			 * then reset the shared async state with the SCB
-			 * interrupt masked so a late completion cannot race the
-			 * teardown or leak into the next transfer.
+			/*
+			 * An abort cannot recover a transfer that never
+			 * completes, for example on a line held low: the SCB
+			 * stays busy and every later transfer would time out.
+			 * The abort still requests a STOP, but only disabling
+			 * and re-enabling the SCB recovers it
+			 * (Cy_SCB_I2C_MasterWrite() and Cy_SCB_I2C_MasterRead()
+			 * documentation).  The reset runs whether or not the
+			 * abort reached idle.
+			 *
+			 * The interrupt stays masked until the state is
+			 * cleared, so a late completion cannot reach the next
+			 * transfer.
 			 */
-			abort_status = _i2c_abort_async(dev);
-			if (abort_status != CY_RSLT_SUCCESS) {
-				LOG_WRN("I2C abort did not confirm controller idle "
-					"(0x%x); bus may be stuck", abort_status);
-			}
+			_i2c_abort_async(dev);
 
 			irq_disable(config->irq_num);
+			Cy_SCB_I2C_Disable(config->base, &data->context);
+			ifx_cat1_i2c_enable(config, data);
+			ifx_cat1_i2c_target_arm(dev);
 			data->pending = CAT1_I2C_PENDING_NONE;
 			k_sem_reset(&data->transfer_sem);
 			data->irq_cause &= ~I2C_CAT1_EVENTS_MASK;
@@ -1123,13 +1173,7 @@ static int ifx_cat1_i2c_pm_action(const struct device *dev, enum pm_device_actio
 		 * Re-arm the target write buffer lost on power-down; the read
 		 * buffer is re-armed on demand by the read-request event.
 		 */
-		if (data->p_target_config != NULL) {
-			Cy_SCB_I2C_SlaveConfigWriteBuf(config->base,
-						       (uint8_t *)data->target_wr_buffer,
-						       CONFIG_I2C_INFINEON_CAT1_TARGET_BUF,
-						       &data->context);
-			data->irq_cause |= I2C_CAT1_TARGET_EVENTS_MASK;
-		}
+		ifx_cat1_i2c_target_arm(dev);
 		break;
 	}
 #endif /* CONFIG_PM_S2RAM || CONFIG_PM_DEVICE_POWER_DOMAIN */
@@ -1185,10 +1229,7 @@ static int ifx_cat1_i2c_target_register(const struct device *dev, struct i2c_tar
 	}
 
 	/* Arm the RX buffer so the first write after register is ACKed. */
-	Cy_SCB_I2C_SlaveConfigWriteBuf(config->base, (uint8_t *)data->target_wr_buffer,
-				       CONFIG_I2C_INFINEON_CAT1_TARGET_BUF, &data->context);
-
-	data->irq_cause |= I2C_CAT1_TARGET_EVENTS_MASK;
+	ifx_cat1_i2c_target_arm(dev);
 
 	return 0;
 }
@@ -1247,17 +1288,6 @@ static void i2c_isr_handler(const struct device *dev)
 	}
 
 	Cy_SCB_I2C_Interrupt(config->base, &data->context);
-
-	if (data->pending != CAT1_I2C_PENDING_NONE) {
-		/* The write-read read phase is chained from the controller
-		 * WR_CMPLT event, so only the single TX or RX phase needs to be
-		 * cleared once the controller goes idle.
-		 */
-		if (0 == (Cy_SCB_I2C_MasterGetStatus(config->base, &data->context) &
-			  CY_SCB_I2C_MASTER_BUSY)) {
-			data->pending = CAT1_I2C_PENDING_NONE;
-		}
-	}
 }
 
 void ifx_cat1_i2c_cb_wrapper(const struct device *dev, uint32_t event)
@@ -1305,6 +1335,7 @@ static int ifx_cat1_i2c_recover_bus(const struct device *dev)
 		.get_sda = ifx_cat1_i2c_bitbang_get_sda,
 	};
 	uint32_t bitrate_cfg;
+	bool scb_was_enabled;
 	int error = 0;
 
 	if (!gpio_is_ready_dt(&config->scl)) {
@@ -1318,6 +1349,19 @@ static int ifx_cat1_i2c_recover_bus(const struct device *dev)
 	}
 
 	k_sem_take(&data->operation_sem, K_FOREVER);
+
+	/*
+	 * Recovery must leave the SCB enabled or disabled as it found it.
+	 * Sample it before the runtime PM get: RESUME enables the SCB
+	 * unconditionally, so a sample taken after the get reads every
+	 * runtime-suspended instance as enabled.  An unpowered instance counts
+	 * as disabled, since its registers cannot be read.  The get then
+	 * powers and resumes the instance for recovery, and the put hands it
+	 * back to PM.
+	 */
+	scb_was_enabled = pm_device_is_powered(dev) &&
+			  ((SCB_CTRL(config->base) & SCB_CTRL_ENABLED_Msk) != 0U);
+	(void)pm_device_runtime_get(dev);
 
 	/*
 	 * An enabled SCB counts the bus as busy from SCL going low until it
@@ -1367,8 +1411,11 @@ restore:
 	(void)pinctrl_apply_state(config->pcfg, PINCTRL_STATE_DEFAULT);
 
 	/* Re-enable only once the pins belong to the SCB again. */
-	ifx_cat1_i2c_enable(config, data);
+	if (scb_was_enabled) {
+		ifx_cat1_i2c_enable(config, data);
+	}
 
+	(void)pm_device_runtime_put(dev);
 	k_sem_give(&data->operation_sem);
 
 	return error;

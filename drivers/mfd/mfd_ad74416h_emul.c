@@ -12,6 +12,16 @@
  * software reset and DAC update keys, write-1-to-clear alerts, ADC
  * sequences, digital I/O, HART alert registers, and the ALERT and ADC_RDY pins. It also
  * counts violations of the channel function switching rules.
+ *
+ * Conversion results come from codes set by a test, or from an analog front
+ * end that gives the voltages on the sense pins and the diagnostic sources.
+ * A board emulator attaches one with ad74416h_emul_afe_attach().
+ *
+ * With timing enabled, conversion sequences take the time given in data sheet
+ * Table 26 and Table 27, continuous mode repeats until stopped, and linear
+ * DAC slew steps DAC_ACTIVE at the configured rate (Table 32). Without it,
+ * sequences complete within the SPI frame that starts them and linear slew
+ * waits for ad74416h_emul_dac_settle().
  */
 
 #define DT_DRV_COMPAT adi_ad74416h
@@ -39,16 +49,53 @@ LOG_MODULE_REGISTER(mfd_ad74416h_emul, CONFIG_MFD_LOG_LEVEL);
 #define CRC_POLY  0x07
 #define NUM_CH    AD74416H_NUM_CHANNELS
 
+/*
+ * The device's own timing (conversions, slew, watchdog) runs on a work queue
+ * of its own. On the system work queue it would wait behind driver work that
+ * blocks on the driver lock, such as alert handling, while the driver holds
+ * that lock waiting for the emulated device.
+ */
+K_THREAD_STACK_DEFINE(ad74416h_emul_wq_stack, CONFIG_EMUL_AD74416H_WORKQ_STACK_SIZE);
+static struct k_work_q ad74416h_emul_wq;
+
 struct ad74416h_emul_cfg {
 	uint8_t dev_addr;
 	struct gpio_dt_spec alert_gpio;
 	struct gpio_dt_spec adc_rdy_gpio;
 };
 
+struct ad74416h_emul_slew {
+	struct k_work_delayable work;
+	const struct emul *target;
+	uint8_t ch;
+	/* Time of the last step, in nanoseconds */
+	int64_t last_ns;
+};
+
 struct ad74416h_emul_data {
 	uint16_t regs[256];
 	uint16_t readback;
 	uint32_t adc_codes[8];
+	/* Bit n: adc_codes[n] overrides the analog front end */
+	uint8_t adc_override;
+	const struct ad74416h_emul_afe_api *afe;
+	void *afe_ctx;
+	bool bus_in_off;
+	bool bus_out_off;
+	/* Device address set by the AD0 and AD1 pins */
+	uint8_t dev_addr;
+	/* ALERT and ADC_RDY not connected: the pins idle inactive */
+	bool alert_pin_off;
+	bool adc_rdy_pin_off;
+	bool timing;
+	/* The ADC ran a sequence since it was last idle or powered down */
+	bool adc_running;
+	struct k_mutex lock;
+	struct k_work_delayable adc_work;
+	/* SPI watchdog, restarted by every valid frame (data sheet Table 37) */
+	struct k_work_delayable wdt_work;
+	const struct emul *target;
+	struct ad74416h_emul_slew slew[NUM_CH];
 	bool adc_hang;
 	bool cal_mem_fault;
 	uint16_t last_key;
@@ -160,8 +207,9 @@ static void alerts_update(const struct emul *target)
 
 	if (cfg->alert_gpio.port != NULL) {
 		/* RESET_OCCURRED has no mask bit */
-		bool active = (alert & ~r[AD74416H_REG_ALERT_MASK]) != 0 ||
-			      (alert & AD74416H_ALERT_RESET_OCCURRED) != 0;
+		bool active = !data->alert_pin_off &&
+			      ((alert & ~r[AD74416H_REG_ALERT_MASK]) != 0 ||
+			       (alert & AD74416H_ALERT_RESET_OCCURRED) != 0);
 		bool active_low = (cfg->alert_gpio.dt_flags & GPIO_ACTIVE_LOW) != 0;
 
 		(void)gpio_emul_input_set(cfg->alert_gpio.port, cfg->alert_gpio.pin,
@@ -172,6 +220,9 @@ static void alerts_update(const struct emul *target)
 static void adc_rdy_set(const struct emul *target, bool active)
 {
 	const struct ad74416h_emul_cfg *cfg = target->cfg;
+	const struct ad74416h_emul_data *data = target->data;
+
+	active = active && !data->adc_rdy_pin_off;
 
 	if (cfg->adc_rdy_gpio.port != NULL) {
 		bool active_low = (cfg->adc_rdy_gpio.dt_flags & GPIO_ACTIVE_LOW) != 0;
@@ -179,6 +230,195 @@ static void adc_rdy_set(const struct emul *target, bool active)
 		(void)gpio_emul_input_set(cfg->adc_rdy_gpio.port, cfg->adc_rdy_gpio.pin,
 					  active != active_low);
 	}
+}
+
+static void drive_fill(const struct ad74416h_emul_data *data, int ch,
+		       struct ad74416h_emul_drive *drive)
+{
+	const uint16_t *r = data->regs;
+	uint16_t out = r[AD74416H_REG_OUTPUT_CONFIG(ch)];
+
+	drive->func = FIELD_GET(AD74416H_CH_FUNC, r[AD74416H_REG_CH_FUNC_SETUP(ch)]);
+	drive->bipolar = (out & AD74416H_OUT_VOUT_RANGE) != 0;
+	drive->i_limit_8ma = (out & AD74416H_OUT_I_LIMIT) != 0;
+	drive->dac_active = r[AD74416H_REG_DAC_ACTIVE(ch)];
+	drive->vout_uv = 0;
+	drive->iout_ua = 0;
+
+	switch (drive->func) {
+	case AD74416H_CH_FUNC_VOUT:
+		drive->vout_uv = ad74416h_dac_code_to_uv(drive->bipolar, drive->dac_active);
+		break;
+	case AD74416H_CH_FUNC_IOUT:
+	case AD74416H_CH_FUNC_IOUT_HART:
+		drive->iout_ua = ad74416h_dac_code_to_ua(drive->dac_active);
+		break;
+	default:
+		break;
+	}
+}
+
+/* Tell the front end that a channel's drive may have changed */
+static void drive_notify(struct ad74416h_emul_data *data, int ch)
+{
+	struct ad74416h_emul_drive drive;
+
+	if (data->afe == NULL || data->afe->drive_changed == NULL) {
+		return;
+	}
+
+	drive_fill(data, ch, &drive);
+	data->afe->drive_changed(data->afe_ctx, ch, &drive);
+}
+
+static void drive_notify_all(struct ad74416h_emul_data *data)
+{
+	for (int ch = 0; ch < NUM_CH; ch++) {
+		drive_notify(data, ch);
+	}
+}
+
+/* Tell the front end about a GPIO pin's output */
+static void gpio_notify(struct ad74416h_emul_data *data, int pin)
+{
+	uint16_t g = data->regs[AD74416H_REG_GPIO_CONFIG(pin)];
+	bool driven = FIELD_GET(AD74416H_GPIO_SELECT, g) == AD74416H_GPIO_SEL_GPO;
+
+	if (data->afe == NULL || data->afe->gpio_changed == NULL) {
+		return;
+	}
+
+	data->afe->gpio_changed(data->afe_ctx, pin, driven && (g & AD74416H_GPIO_GPO_DATA) != 0,
+				driven);
+}
+
+static void gpio_notify_all(struct ad74416h_emul_data *data)
+{
+	for (int pin = 0; pin < AD74416H_NUM_GPIOS; pin++) {
+		gpio_notify(data, pin);
+	}
+}
+
+/* Software, broadcast, hardware or power-on reset */
+static void device_reset(struct ad74416h_emul_data *data)
+{
+	(void)k_work_cancel_delayable(&data->adc_work);
+	(void)k_work_cancel_delayable(&data->wdt_work);
+	for (int ch = 0; ch < NUM_CH; ch++) {
+		(void)k_work_cancel_delayable(&data->slew[ch].work);
+	}
+	data->adc_running = false;
+	reset_defaults(data);
+	data->stats.resets++;
+	drive_notify_all(data);
+	gpio_notify_all(data);
+}
+
+/* SPI watchdog timeout for WDT_TIMEOUT, data sheet Table 37 */
+static uint32_t wdt_timeout_ms(uint16_t wdt_config)
+{
+	static const uint16_t ms[] = {1, 5, 10, 25, 50, 100, 250, 500, 750, 1000, 2000};
+	uint8_t code = FIELD_GET(AD74416H_WDT_TIMEOUT, wdt_config);
+
+	/* Other codes select 1000 ms */
+	return code < ARRAY_SIZE(ms) ? ms[code] : 1000;
+}
+
+/* A valid frame restarts the watchdog; a disabled watchdog stops */
+static void wdt_kick(struct ad74416h_emul_data *data)
+{
+	uint16_t wdt_config = data->regs[AD74416H_REG_WDT_CONFIG];
+
+	if ((wdt_config & AD74416H_WDT_EN) != 0) {
+		(void)k_work_reschedule_for_queue(&ad74416h_emul_wq, &data->wdt_work,
+						  K_MSEC(wdt_timeout_ms(wdt_config)));
+	} else {
+		(void)k_work_cancel_delayable(&data->wdt_work);
+	}
+}
+
+/* No valid frame within the timeout: the device resets and flags RESET_OCCURRED */
+static void wdt_work_handler(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct ad74416h_emul_data *data = CONTAINER_OF(dwork, struct ad74416h_emul_data, wdt_work);
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	device_reset(data);
+	data->stats.wdt_resets++;
+	alerts_update(data->target);
+	k_mutex_unlock(&data->lock);
+}
+
+/* Voltage the ADC mux selects, in nanovolts (data sheet Table 23) */
+static int64_t mux_nv(const struct ad74416h_emul_pins *pins, uint8_t mux)
+{
+	switch (mux) {
+	case AD74416H_ADC_MUX_LF_TO_AGND:
+		return pins->senself_nv;
+	case AD74416H_ADC_MUX_HF_TO_LF:
+		return pins->sensehf_nv - pins->senself_nv;
+	case AD74416H_ADC_MUX_VSENSEN_TO_AGND:
+		return pins->vsensen_nv;
+	case AD74416H_ADC_MUX_LF_TO_VSENSEN:
+		return pins->senself_nv - pins->vsensen_nv;
+	default:
+		/* AGND to AGND */
+		return 0;
+	}
+}
+
+/* Code for a channel conversion */
+static uint32_t adc_channel_code(struct ad74416h_emul_data *data, int ch)
+{
+	uint16_t cfg = data->regs[AD74416H_REG_ADC_CONFIG(ch)];
+	struct ad74416h_emul_drive drive;
+	struct ad74416h_emul_pins pins;
+
+	if ((data->adc_override & BIT(ch)) != 0 || data->afe == NULL ||
+	    data->afe->pins_get == NULL) {
+		return data->adc_codes[ch];
+	}
+
+	drive_fill(data, ch, &drive);
+	if (data->afe->pins_get(data->afe_ctx, ch, &drive, &pins) < 0) {
+		return data->adc_codes[ch];
+	}
+
+	return ad74416h_adc_nv_to_code(FIELD_GET(AD74416H_ADC_CONV_RANGE, cfg),
+				       mux_nv(&pins, FIELD_GET(AD74416H_ADC_CONV_MUX, cfg)));
+}
+
+/* Code for a diagnostic slot */
+static uint16_t adc_diag_code(struct ad74416h_emul_data *data, int slot)
+{
+	const uint16_t *r = data->regs;
+	uint8_t diag = (r[AD74416H_REG_DIAG_ASSIGN] >> (4 * slot)) & 0xF;
+	int32_t aux = 0;
+	int64_t value;
+
+	if ((data->adc_override & BIT(4 + slot)) != 0 || data->afe == NULL ||
+	    data->afe->diag_get == NULL) {
+		return data->adc_codes[4 + slot] & 0xFFFF;
+	}
+
+	if (data->afe->diag_get(data->afe_ctx, diag, slot, &value) < 0) {
+		return data->adc_codes[4 + slot] & 0xFFFF;
+	}
+
+	if (diag == AD74416H_DIAG_VSENSEP) {
+		int64_t avdd_hi;
+
+		/* The VSENSEP scale depends on DIN_THRESH_MODE (Table 30) */
+		if ((r[AD74416H_REG_DIN_CONFIG1(slot)] & AD74416H_DIN_THRESH_MODE) != 0) {
+			aux = INT32_MIN;
+		} else if (data->afe->diag_get(data->afe_ctx, AD74416H_DIAG_AVDD_HI, slot,
+					       &avdd_hi) == 0) {
+			aux = CLAMP(avdd_hi, 0, INT32_MAX);
+		}
+	}
+
+	return ad74416h_diag_value_to_code(diag, value, aux);
 }
 
 static void func_defaults(struct ad74416h_emul_data *data, int ch, uint8_t func)
@@ -274,6 +514,135 @@ static void ch_func_write(struct ad74416h_emul_data *data, int ch, uint16_t val)
 	func_defaults(data, ch, func);
 }
 
+/* Conversion time components in microseconds (data sheet Table 26 and Table 27) */
+struct conv_time {
+	uint32_t pipeline_us;
+	uint32_t conv_us;
+	uint32_t switch_us;
+};
+
+#define ADC_POWER_UP_US 100
+#define SPI_TRANSFER_US 3
+
+static const struct conv_time ch_conv_times[16] = {
+	[0x0] = {5000, 100000, 5024}, [0x1] = {67, 50000, 100},  [0x3] = {2574, 50000, 2519},
+	[0x4] = {1000, 5000, 950},    [0x6] = {386, 4583, 331},  [0x8] = {67, 833, 13},
+	[0x9] = {124, 833, 69},       [0xC] = {68, 208, 13},     [0xD] = {40, 104, 13},
+};
+
+static const struct conv_time diag_conv_times[8] = {
+	[0x0] = {67, 50000, 100}, [0x1] = {1740, 48330, 1685}, [0x2] = {124, 833, 69},
+	[0x3] = {68, 208, 13},    [0x4] = {40, 104, 13},       [0x5] = {40, 52, 13},
+};
+
+/* Reserved channel rates are treated as 20 SPS, reserved diagnostic rates are 20 SPS */
+static const struct conv_time *ch_conv_time(const struct ad74416h_emul_data *data, int ch)
+{
+	uint8_t rate = FIELD_GET(AD74416H_ADC_CONV_RATE, data->regs[AD74416H_REG_ADC_CONFIG(ch)]);
+
+	return ch_conv_times[rate].conv_us != 0 ? &ch_conv_times[rate] : &ch_conv_times[0x1];
+}
+
+static const struct conv_time *diag_conv_time(uint16_t ctrl)
+{
+	uint8_t rate = FIELD_GET(AD74416H_CONV_RATE_DIAG, ctrl);
+
+	return diag_conv_times[rate].conv_us != 0 ? &diag_conv_times[rate] : &diag_conv_times[0];
+}
+
+/* Time from the start of a sequence to its results, in microseconds */
+static uint32_t sequence_us(const struct ad74416h_emul_data *data, uint16_t ctrl, bool first)
+{
+	uint32_t us = 0;
+	bool any = false;
+
+	for (int i = 0; i < NUM_CH + AD74416H_NUM_DIAGS; i++) {
+		const struct conv_time *t;
+
+		if (i < NUM_CH) {
+			if ((ctrl & AD74416H_CONV_CH_EN(i)) == 0) {
+				continue;
+			}
+			t = ch_conv_time(data, i);
+		} else {
+			if ((ctrl & AD74416H_CONV_DIAG_EN(i - NUM_CH)) == 0) {
+				continue;
+			}
+			t = diag_conv_time(ctrl);
+		}
+
+		if (!any && first) {
+			us += ADC_POWER_UP_US + SPI_TRANSFER_US + t->pipeline_us;
+		} else {
+			us += t->switch_us;
+		}
+		us += t->conv_us;
+		any = true;
+	}
+
+	return us;
+}
+
+/* Fill the result registers of the enabled channels and diagnostics */
+static void adc_results_fill(struct ad74416h_emul_data *data, uint16_t ctrl)
+{
+	uint16_t *r = data->regs;
+
+	data->seq_count = (data->seq_count + 1) & 0x3;
+
+	for (int ch = 0; ch < NUM_CH; ch++) {
+		uint16_t cfg = r[AD74416H_REG_ADC_CONFIG(ch)];
+		uint32_t code;
+
+		if ((ctrl & AD74416H_CONV_CH_EN(ch)) == 0) {
+			continue;
+		}
+		code = adc_channel_code(data, ch);
+		r[AD74416H_REG_ADC_RESULT_UPR(ch)] =
+			FIELD_PREP(AD74416H_RES_CONV_RES_MUX,
+				   FIELD_GET(AD74416H_ADC_CONV_MUX, cfg)) |
+			FIELD_PREP(AD74416H_RES_CONV_RES_RANGE,
+				   FIELD_GET(AD74416H_ADC_CONV_RANGE, cfg)) |
+			FIELD_PREP(AD74416H_RES_CONV_SEQ_COUNT, data->seq_count) |
+			FIELD_PREP(AD74416H_RES_CONV_RES_UPR, code >> 16);
+		r[AD74416H_REG_ADC_RESULT(ch)] = code & 0xFFFF;
+	}
+	for (int d = 0; d < AD74416H_NUM_DIAGS; d++) {
+		if ((ctrl & AD74416H_CONV_DIAG_EN(d)) != 0) {
+			r[AD74416H_REG_ADC_DIAG_RESULT(d)] = adc_diag_code(data, d);
+		}
+	}
+}
+
+/* End of a timed sequence */
+static void adc_work_handler(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct ad74416h_emul_data *data = CONTAINER_OF(dwork, struct ad74416h_emul_data, adc_work);
+	const struct emul *target = data->target;
+	uint16_t *r = data->regs;
+	uint16_t ctrl;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+
+	ctrl = r[AD74416H_REG_ADC_CONV_CTRL];
+	adc_results_fill(data, ctrl);
+	r[AD74416H_REG_LIVE_STATUS] |= AD74416H_LIVE_ADC_DATA_RDY;
+
+	/* ADC_RDY makes an active edge for each sequence */
+	adc_rdy_set(target, false);
+	adc_rdy_set(target, true);
+
+	if (FIELD_GET(AD74416H_CONV_SEQ, ctrl) == AD74416H_CONV_SEQ_CONTINUOUS) {
+		k_work_schedule_for_queue(&ad74416h_emul_wq, &data->adc_work,
+					  K_USEC(sequence_us(data, ctrl, false)));
+	} else {
+		r[AD74416H_REG_LIVE_STATUS] &= ~AD74416H_LIVE_ADC_BUSY;
+	}
+
+	k_mutex_unlock(&data->lock);
+}
+
 static void adc_sequence(const struct emul *target, uint16_t ctrl)
 {
 	struct ad74416h_emul_data *data = target->data;
@@ -282,8 +651,10 @@ static void adc_sequence(const struct emul *target, uint16_t ctrl)
 
 	adc_rdy_set(target, false);
 	r[AD74416H_REG_LIVE_STATUS] &= ~(AD74416H_LIVE_ADC_DATA_RDY | AD74416H_LIVE_ADC_BUSY);
+	(void)k_work_cancel_delayable(&data->adc_work);
 
 	if (seq != AD74416H_CONV_SEQ_SINGLE && seq != AD74416H_CONV_SEQ_CONTINUOUS) {
+		data->adc_running = false;
 		return;
 	}
 
@@ -292,31 +663,84 @@ static void adc_sequence(const struct emul *target, uint16_t ctrl)
 		return;
 	}
 
-	data->seq_count = (data->seq_count + 1) & 0x3;
-
-	for (int ch = 0; ch < NUM_CH; ch++) {
-		uint16_t cfg = r[AD74416H_REG_ADC_CONFIG(ch)];
-
-		if ((ctrl & AD74416H_CONV_CH_EN(ch)) == 0) {
-			continue;
-		}
-		r[AD74416H_REG_ADC_RESULT_UPR(ch)] =
-			FIELD_PREP(AD74416H_RES_CONV_RES_MUX,
-				   FIELD_GET(AD74416H_ADC_CONV_MUX, cfg)) |
-			FIELD_PREP(AD74416H_RES_CONV_RES_RANGE,
-				   FIELD_GET(AD74416H_ADC_CONV_RANGE, cfg)) |
-			FIELD_PREP(AD74416H_RES_CONV_SEQ_COUNT, data->seq_count) |
-			FIELD_PREP(AD74416H_RES_CONV_RES_UPR, data->adc_codes[ch] >> 16);
-		r[AD74416H_REG_ADC_RESULT(ch)] = data->adc_codes[ch] & 0xFFFF;
-	}
-	for (int d = 0; d < AD74416H_NUM_DIAGS; d++) {
-		if ((ctrl & AD74416H_CONV_DIAG_EN(d)) != 0) {
-			r[AD74416H_REG_ADC_DIAG_RESULT(d)] = data->adc_codes[4 + d] & 0xFFFF;
-		}
+	if (data->timing) {
+		r[AD74416H_REG_LIVE_STATUS] |= AD74416H_LIVE_ADC_BUSY;
+		k_work_reschedule_for_queue(&ad74416h_emul_wq, &data->adc_work,
+					    K_USEC(sequence_us(data, ctrl, !data->adc_running)));
+		data->adc_running = true;
+		return;
 	}
 
+	adc_results_fill(data, ctrl);
 	r[AD74416H_REG_LIVE_STATUS] |= AD74416H_LIVE_ADC_DATA_RDY;
 	adc_rdy_set(target, true);
+}
+
+/* Linear slew step sizes in codes and update periods in ns (data sheet Table 32) */
+static const uint16_t slew_step_codes[] = {512, 960, 4000, 14560};
+static const uint32_t slew_period_ns[] = {208333, 13021, 6510, 4340};
+
+static int64_t now_ns(void)
+{
+	return k_ticks_to_ns_floor64(k_uptime_ticks());
+}
+
+/* Step DAC_ACTIVE toward DAC_CODE for the time since the last step */
+static void slew_work_handler(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct ad74416h_emul_slew *slew = CONTAINER_OF(dwork, struct ad74416h_emul_slew, work);
+	struct ad74416h_emul_data *data = slew->target->data;
+	uint16_t *r = data->regs;
+	uint8_t ch = slew->ch;
+	uint16_t out;
+	int64_t now;
+	int64_t steps;
+	int32_t active;
+	int32_t target_code;
+	int32_t step;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+
+	out = r[AD74416H_REG_OUTPUT_CONFIG(ch)];
+	if (FIELD_GET(AD74416H_OUT_SLEW_EN, out) != AD74416H_SLEW_LINEAR) {
+		/* Slew disabled while slewing: DAC_ACTIVE stays where it is */
+		goto out;
+	}
+
+	now = now_ns();
+	steps = (now - slew->last_ns) / slew_period_ns[FIELD_GET(AD74416H_OUT_SLEW_LIN_RATE, out)];
+	if (steps > 0) {
+		active = r[AD74416H_REG_DAC_ACTIVE(ch)];
+		target_code = r[AD74416H_REG_DAC_CODE(ch)];
+		step = MIN(steps * slew_step_codes[FIELD_GET(AD74416H_OUT_SLEW_LIN_STEP, out)],
+			   UINT16_MAX);
+		active = target_code > active ? MIN(active + step, target_code)
+					      : MAX(active - step, target_code);
+		r[AD74416H_REG_DAC_ACTIVE(ch)] = active;
+		slew->last_ns += steps * slew_period_ns[FIELD_GET(AD74416H_OUT_SLEW_LIN_RATE, out)];
+		drive_notify(data, ch);
+	}
+
+	if (r[AD74416H_REG_DAC_ACTIVE(ch)] != r[AD74416H_REG_DAC_CODE(ch)]) {
+		k_work_schedule_for_queue(
+			&ad74416h_emul_wq, &slew->work,
+			K_NSEC(slew_period_ns[FIELD_GET(AD74416H_OUT_SLEW_LIN_RATE, out)]));
+	}
+
+out:
+	k_mutex_unlock(&data->lock);
+}
+
+static void slew_start(struct ad74416h_emul_data *data, int ch)
+{
+	struct ad74416h_emul_slew *slew = &data->slew[ch];
+	uint16_t out = data->regs[AD74416H_REG_OUTPUT_CONFIG(ch)];
+
+	slew->last_ns = now_ns();
+	k_work_reschedule_for_queue(
+		&ad74416h_emul_wq, &slew->work,
+		K_NSEC(slew_period_ns[FIELD_GET(AD74416H_OUT_SLEW_LIN_RATE, out)]));
 }
 
 static void hart_write(struct ad74416h_emul_data *data, int ch, uint8_t base, uint16_t val)
@@ -370,6 +794,7 @@ static void reg_write(const struct emul *target, uint8_t reg, uint16_t val)
 		switch (base) {
 		case AD74416H_REG_CH_FUNC_SETUP(0):
 			ch_func_write(data, ch, val);
+			drive_notify(data, ch);
 			break;
 		case AD74416H_REG_OUTPUT_CONFIG(0): {
 			uint16_t keep_hiz = AD74416H_OUT_VOUT_RANGE | AD74416H_OUT_VIOUT_DRV_EN_DLY;
@@ -383,17 +808,23 @@ static void reg_write(const struct emul *target, uint8_t reg, uint16_t val)
 			}
 			r[reg] = (val & ~AD74416H_OUT_HART_COMPL_SETTLED) |
 				 (r[reg] & AD74416H_OUT_HART_COMPL_SETTLED);
+			drive_notify(data, ch);
 			break;
 		}
 		case AD74416H_REG_DAC_CODE(0): {
 			uint16_t out = r[AD74416H_REG_OUTPUT_CONFIG(ch)];
 
 			r[reg] = val;
-			/* Linear slewing completes with ad74416h_emul_dac_settle() */
-			if ((out & AD74416H_OUT_WAIT_LDAC_CMD) == 0 &&
-			    FIELD_GET(AD74416H_OUT_SLEW_EN, out) != AD74416H_SLEW_LINEAR) {
-				r[AD74416H_REG_DAC_ACTIVE(ch)] = val;
+			if ((out & AD74416H_OUT_WAIT_LDAC_CMD) != 0) {
+				break;
 			}
+			if (FIELD_GET(AD74416H_OUT_SLEW_EN, out) != AD74416H_SLEW_LINEAR) {
+				r[AD74416H_REG_DAC_ACTIVE(ch)] = val;
+				drive_notify(data, ch);
+			} else if (data->timing) {
+				slew_start(data, ch);
+			}
+			/* Otherwise ad74416h_emul_dac_settle() completes linear slewing */
 			break;
 		}
 		case AD74416H_REG_DAC_ACTIVE(0):
@@ -417,6 +848,7 @@ static void reg_write(const struct emul *target, uint8_t reg, uint16_t val)
 	switch (reg) {
 	case AD74416H_REG_GPIO_CONFIG(0)... AD74416H_REG_GPIO_CONFIG(5):
 		r[reg] = (val & ~AD74416H_GPIO_GPI_DATA) | (r[reg] & AD74416H_GPIO_GPI_DATA);
+		gpio_notify(data, reg - AD74416H_REG_GPIO_CONFIG(0));
 		break;
 	case AD74416H_REG_ADC_CONV_CTRL:
 		r[reg] = val & GENMASK(13, 0);
@@ -456,20 +888,19 @@ static void reg_write(const struct emul *target, uint8_t reg, uint16_t val)
 	case AD74416H_REG_CMD_KEY:
 		if (data->last_key == AD74416H_CMD_SW_RESET_KEY1 &&
 		    val == AD74416H_CMD_SW_RESET_KEY2) {
-			reset_defaults(data);
-			data->stats.resets++;
+			device_reset(data);
 		} else if (val == AD74416H_CMD_DAC_UPDATE) {
 			for (int c = 0; c < NUM_CH; c++) {
 				r[AD74416H_REG_DAC_ACTIVE(c)] = r[AD74416H_REG_DAC_CODE(c)];
 			}
+			drive_notify_all(data);
 		}
 		data->last_key = val;
 		break;
 	case AD74416H_REG_BROADCAST_CMD_KEY:
 		if (data->last_bcast_key == AD74416H_BCAST_SW_RESET_KEY1 &&
 		    val == AD74416H_BCAST_SW_RESET_KEY2) {
-			reset_defaults(data);
-			data->stats.resets++;
+			device_reset(data);
 		}
 		data->last_bcast_key = val;
 		break;
@@ -507,7 +938,6 @@ static uint16_t reg_read(struct ad74416h_emul_data *data, uint16_t addr)
 static int ad74416h_emul_io(const struct emul *target, const struct spi_config *config,
 			    const struct spi_buf_set *tx_bufs, const struct spi_buf_set *rx_bufs)
 {
-	const struct ad74416h_emul_cfg *cfg = target->cfg;
 	struct ad74416h_emul_data *data = target->data;
 	uint8_t tx[FRAME_LEN];
 	uint8_t rx[FRAME_LEN];
@@ -518,6 +948,20 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 
 	if (tx_bufs == NULL) {
 		return -EINVAL;
+	}
+
+	if (data->bus_out_off && rx_bufs != NULL) {
+		/* MISO floats: the host reads zeros */
+		for (size_t i = 0; i < rx_bufs->count; i++) {
+			if (rx_bufs->buffers[i].buf != NULL) {
+				memset(rx_bufs->buffers[i].buf, 0, rx_bufs->buffers[i].len);
+			}
+		}
+	}
+
+	if (data->bus_in_off) {
+		/* The device sees no clocks */
+		return 0;
 	}
 
 	for (size_t i = 0; i < tx_bufs->count; i++) {
@@ -539,10 +983,12 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 		return 0;
 	}
 
+	k_mutex_lock(&data->lock, K_FOREVER);
+
 	/* The read stage shifts out the register selected by READ_SELECT */
 	alerts_update(target);
 	rb_val = reg_read(data, data->readback);
-	rx[0] = BIT(7) | FIELD_PREP(GENMASK(5, 4), cfg->dev_addr) |
+	rx[0] = BIT(7) | FIELD_PREP(GENMASK(5, 4), data->dev_addr) |
 		FIELD_PREP(BIT(3), data->regs[AD74416H_REG_ALERT_STATUS] != 0) |
 		FIELD_PREP(BIT(2), (data->regs[AD74416H_REG_ALERT_STATUS] & GENMASK(15, 12)) != 0) |
 		FIELD_PREP(BIT(1), (data->regs[AD74416H_REG_ALERT_STATUS] & GENMASK(11, 8)) != 0) |
@@ -552,7 +998,7 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 	sys_put_be16(rb_val, &rx[2]);
 	rx[4] = crc8(rx, 4, CRC_POLY, 0, false);
 
-	if (rx_bufs != NULL) {
+	if (rx_bufs != NULL && !data->bus_out_off) {
 		size_t off = 0;
 
 		for (size_t i = 0; i < rx_bufs->count && off < FRAME_LEN; i++) {
@@ -570,13 +1016,15 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 		data->stats.bad_frames++;
 		data->regs[AD74416H_REG_ALERT_STATUS] |= AD74416H_ALERT_SPI_ERR;
 		alerts_update(target);
+		k_mutex_unlock(&data->lock);
 		return 0;
 	}
 
 	data->stats.frames++;
 
-	if (FIELD_GET(GENMASK(5, 4), tx[0]) == cfg->dev_addr) {
+	if (FIELD_GET(GENMASK(5, 4), tx[0]) == data->dev_addr) {
 		reg_write(target, tx[1], sys_get_be16(&tx[2]));
+		wdt_kick(data);
 	}
 
 	/* GPI_DATA follows the pin, or the output in GPO mode */
@@ -590,6 +1038,7 @@ static int ad74416h_emul_io(const struct emul *target, const struct spi_config *
 	}
 
 	alerts_update(target);
+	k_mutex_unlock(&data->lock);
 	return 0;
 }
 
@@ -615,7 +1064,88 @@ void ad74416h_emul_adc_code_set(const struct emul *target, uint8_t index, uint32
 
 	if (index < ARRAY_SIZE(data->adc_codes)) {
 		data->adc_codes[index] = code;
+		data->adc_override |= BIT(index);
 	}
+}
+
+void ad74416h_emul_adc_code_clear(const struct emul *target, uint8_t index)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	if (index < ARRAY_SIZE(data->adc_codes)) {
+		data->adc_override &= ~BIT(index);
+	}
+}
+
+void ad74416h_emul_afe_attach(const struct emul *target, const struct ad74416h_emul_afe_api *api,
+			      void *ctx)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	data->afe = api;
+	data->afe_ctx = ctx;
+	drive_notify_all(data);
+	gpio_notify_all(data);
+}
+
+void ad74416h_emul_drive_get(const struct emul *target, uint8_t ch,
+			     struct ad74416h_emul_drive *drive)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	if (ch < NUM_CH) {
+		drive_fill(data, ch, drive);
+	}
+}
+
+void ad74416h_emul_bus_disconnect(const struct emul *target, bool input, bool output)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	data->bus_in_off = input;
+	data->bus_out_off = output;
+}
+
+void ad74416h_emul_hw_reset(const struct emul *target)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	device_reset(data);
+	alerts_update(target);
+	k_mutex_unlock(&data->lock);
+}
+
+void ad74416h_emul_dev_addr_set(const struct emul *target, uint8_t addr)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	data->dev_addr = addr & 0x3;
+	k_mutex_unlock(&data->lock);
+}
+
+void ad74416h_emul_irq_pins_disconnect(const struct emul *target, bool alert, bool adc_rdy)
+{
+	struct ad74416h_emul_data *data = target->data;
+	bool rdy;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	data->alert_pin_off = alert;
+	data->adc_rdy_pin_off = adc_rdy;
+	rdy = (data->regs[AD74416H_REG_LIVE_STATUS] & AD74416H_LIVE_ADC_DATA_RDY) != 0;
+	alerts_update(target);
+	adc_rdy_set(target, rdy);
+	k_mutex_unlock(&data->lock);
+}
+
+void ad74416h_emul_timing_set(const struct emul *target, bool enable)
+{
+	struct ad74416h_emul_data *data = target->data;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	data->timing = enable;
+	k_mutex_unlock(&data->lock);
 }
 
 void ad74416h_emul_adc_hang(const struct emul *target, bool hang)
@@ -657,7 +1187,11 @@ void ad74416h_emul_dac_settle(const struct emul *target, uint8_t ch)
 {
 	struct ad74416h_emul_data *data = target->data;
 
+	k_mutex_lock(&data->lock, K_FOREVER);
+	(void)k_work_cancel_delayable(&data->slew[ch].work);
 	data->regs[AD74416H_REG_DAC_ACTIVE(ch)] = data->regs[AD74416H_REG_DAC_CODE(ch)];
+	drive_notify(data, ch);
+	k_mutex_unlock(&data->lock);
 }
 
 void ad74416h_emul_channel_alert_set(const struct emul *target, uint8_t ch, uint16_t bits)
@@ -699,9 +1233,31 @@ void ad74416h_emul_stats_clear(const struct emul *target)
 
 static int ad74416h_emul_init(const struct emul *target, const struct device *parent)
 {
+	const struct ad74416h_emul_cfg *cfg = target->cfg;
 	struct ad74416h_emul_data *data = target->data;
+	static bool wq_started;
 
 	ARG_UNUSED(parent);
+
+	if (!wq_started) {
+		const struct k_work_queue_config wq_cfg = {.name = "ad74416h_emul"};
+
+		k_work_queue_start(&ad74416h_emul_wq, ad74416h_emul_wq_stack,
+				   K_THREAD_STACK_SIZEOF(ad74416h_emul_wq_stack),
+				   K_HIGHEST_APPLICATION_THREAD_PRIO, &wq_cfg);
+		wq_started = true;
+	}
+
+	data->target = target;
+	data->dev_addr = cfg->dev_addr;
+	k_mutex_init(&data->lock);
+	k_work_init_delayable(&data->adc_work, adc_work_handler);
+	k_work_init_delayable(&data->wdt_work, wdt_work_handler);
+	for (int ch = 0; ch < NUM_CH; ch++) {
+		data->slew[ch].target = target;
+		data->slew[ch].ch = ch;
+		k_work_init_delayable(&data->slew[ch].work, slew_work_handler);
+	}
 
 	reset_defaults(data);
 	return 0;

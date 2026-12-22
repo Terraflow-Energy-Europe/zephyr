@@ -34,9 +34,41 @@ struct at24_emul_cfg {
 	uint32_t size;
 	/** Address of EEPROM on i2c bus */
 	uint16_t addr;
-	/** Address width for EEPROM in bits (only 8 is supported at present) */
+	/** Address width for EEPROM in bits (8 or 16) */
 	uint8_t addr_width;
 };
+
+/**
+ * Get the word address that starts a message
+ *
+ * The address is sent most significant byte first. Like the real device, bits
+ * above the EEPROM size are ignored.
+ *
+ * @param cfg Emulator configuration
+ * @param msg Write message that starts with the word address
+ * @param addr Returns the word address
+ * @retval 0 If successful
+ * @retval -EIO If the message is shorter than the address
+ */
+static int at24_emul_get_addr(const struct at24_emul_cfg *cfg, const struct i2c_msg *msg,
+			      uint32_t *addr)
+{
+	uint8_t addr_bytes = cfg->addr_width / 8;
+	uint32_t val = 0;
+
+	if (msg->len < addr_bytes) {
+		LOG_ERR("Message too short for a %u-bit address", cfg->addr_width);
+		return -EIO;
+	}
+
+	for (uint8_t i = 0; i < addr_bytes; i++) {
+		val = (val << 8) | msg->buf[i];
+	}
+
+	*addr = val % cfg->size;
+
+	return 0;
+}
 
 /**
  * Emulator an I2C transfer to an AT24 chip
@@ -60,9 +92,12 @@ static int at24_emul_transfer(const struct emul *target, struct i2c_msg *msgs,
 	unsigned int len;
 	bool too_fast;
 	uint32_t i2c_cfg;
+	uint8_t addr_bytes;
+	int ret;
 
 	data = target->data;
 	cfg = target->cfg;
+	addr_bytes = cfg->addr_width / 8;
 
 	if (cfg->addr != addr) {
 		LOG_ERR("Address mismatch, expected %02x, got %02x", cfg->addr,
@@ -92,16 +127,22 @@ static int at24_emul_transfer(const struct emul *target, struct i2c_msg *msgs,
 			/* Zero-length write used for I2C device probing - ACK it */
 			return 0;
 		}
-		data->cur_reg = msgs->buf[0];
-		len = MIN(msgs->len - 1, cfg->size - data->cur_reg);
-		memcpy(&cfg->buf[data->cur_reg], &msgs->buf[1], len);
+		ret = at24_emul_get_addr(cfg, msgs, &data->cur_reg);
+		if (ret < 0) {
+			return ret;
+		}
+		len = MIN(msgs->len - addr_bytes, cfg->size - data->cur_reg);
+		memcpy(&cfg->buf[data->cur_reg], &msgs->buf[addr_bytes], len);
 		return 0;
 	case 2:
 		if (msgs->flags & I2C_MSG_READ) {
 			LOG_ERR("Unexpected read");
 			return -EIO;
 		}
-		data->cur_reg = msgs->buf[0];
+		ret = at24_emul_get_addr(cfg, msgs, &data->cur_reg);
+		if (ret < 0) {
+			return ret;
+		}
 
 		/* Now process the 'read' part of the message */
 		msgs++;
@@ -157,13 +198,16 @@ static int emul_atmel_at24_init(const struct emul *target, const struct device *
 }
 
 #define EEPROM_AT24_EMUL(n)                                                                        \
+	BUILD_ASSERT(DT_INST_PROP(n, address_width) == 8 ||                                        \
+		     DT_INST_PROP(n, address_width) == 16,                                         \
+		     "AT24 emulator supports only 8 and 16-bit addresses");                        \
 	static uint8_t at24_emul_buf_##n[DT_INST_PROP(n, size)];                                   \
 	static struct at24_emul_data at24_emul_data_##n;                                           \
 	static const struct at24_emul_cfg at24_emul_cfg_##n = {                                    \
 		.buf = at24_emul_buf_##n,                                                          \
 		.size = DT_INST_PROP(n, size),                                                     \
 		.addr = DT_INST_REG_ADDR(n),                                                       \
-		.addr_width = 8,                                                                   \
+		.addr_width = DT_INST_PROP(n, address_width),                                      \
 	};                                                                                         \
 	EMUL_DT_INST_DEFINE(n, emul_atmel_at24_init, &at24_emul_data_##n, &at24_emul_cfg_##n,      \
 			    &bus_api, NULL)

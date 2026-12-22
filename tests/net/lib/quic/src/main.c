@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(net_test, CONFIG_QUIC_LOG_LEVEL);
 #include <zephyr/net/socket.h>
 #include <zephyr/net/tls_credentials.h>
 #include <zephyr/net/quic.h>
+#include <zephyr/sys/fdtable.h>
 
 #include "net_private.h"
 #include "pmtu.h"
@@ -601,6 +602,24 @@ static size_t count_new_quic_closed_contexts(const struct quic_closed_stats_snap
 		if (snapshot->entries[i].id > baseline_id) {
 			count++;
 		}
+	}
+
+	return count;
+}
+
+/* A connection context can close a moment after its socket: the QUIC service
+ * thread drops the last reference of a stream once it has handled the frame
+ * whose data the application read before closing the stream.
+ */
+static size_t wait_new_quic_closed_contexts(struct quic_closed_stats_snapshot *snapshot,
+					    int baseline_id, size_t expected)
+{
+	size_t count = count_new_quic_closed_contexts(snapshot, baseline_id);
+
+	for (size_t i = 0U; i < 100U && count < expected; i++) {
+		k_sleep(K_MSEC(10));
+		copy_quic_closed_context_stats(snapshot);
+		count = count_new_quic_closed_contexts(snapshot, baseline_id);
 	}
 
 	return count;
@@ -6124,6 +6143,7 @@ ZTEST(net_socket_quic, test_470_connection_statistics_track_traffic)
 	const struct quic_closed_context_stats *closed_client;
 	const struct quic_closed_context_stats *closed_server;
 	int closed_baseline_id;
+	size_t closed_count;
 #endif
 	int ret;
 
@@ -6173,7 +6193,8 @@ ZTEST(net_socket_quic, test_470_connection_statistics_track_traffic)
 	zassert_equal(stats_after.connections_opened - stats_before.connections_opened, 3U,
 		      "Expected listener, client, and accepted server connection opens");
 #if defined(CONFIG_QUIC_STATS_HISTORY)
-	zassert_equal(count_new_quic_closed_contexts(&closed_after, closed_baseline_id), 2U,
+	closed_count = wait_new_quic_closed_contexts(&closed_after, closed_baseline_id, 2U);
+	zassert_equal(closed_count, 2U,
 		      "Expected only client and accepted server contexts in closed stats history");
 
 	closed_client = find_new_quic_closed_context_stats(&closed_after, closed_baseline_id, false,
@@ -7025,6 +7046,13 @@ ZTEST(net_socket_quic, test_491_stream_lookup_keeps_connections_apart)
 	link_test_stream(&stream_a, ctx, ep_a, 0);
 	link_test_stream(&stream_b, ctx, ep_b, 0);
 
+	/* The lookup skips streams that are being released */
+	zassert_is_null(quic_find_stream(ctx, ep_a, 0),
+			"Found a stream that is being released");
+
+	atomic_set(&stream_a.refcount, 1);
+	atomic_set(&stream_b.refcount, 1);
+
 	zassert_equal_ptr(quic_find_stream(ctx, ep_a, 0), &stream_a,
 			  "Wrong stream for the first peer");
 	zassert_equal_ptr(quic_find_stream(ctx, ep_b, 0), &stream_b,
@@ -7214,6 +7242,513 @@ ZTEST(net_socket_quic, test_494_stop_sending_for_stream_never_opened)
 
 	ret = quic_connection_close(sock);
 	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+/* One STREAM frame with a length field, without offset and FIN */
+static int stream_frame_for(struct quic_endpoint *ep, uint8_t stream_id,
+			    const uint8_t *data, uint8_t len)
+{
+	uint8_t payload[8];
+	bool ack_only = false;
+
+	__ASSERT_NO_MSG(len <= sizeof(payload) - 3);
+
+	payload[0] = QUIC_FRAME_TYPE_STREAM_BASE | 0x02; /* LEN */
+	payload[1] = stream_id;
+	payload[2] = len;
+
+	if (len > 0U) {
+		memcpy(&payload[3], data, len);
+	}
+
+	return handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					  payload, 3 + len, 3 + len, &ack_only);
+}
+
+/* Accept the first stream as soon as it is queued and close it, then let
+ * the peer open another stream, which can take the slot of the first one.
+ */
+static void accept_and_close_thread(void *p1, void *p2, void *p3)
+{
+	struct quic_endpoint *ep = p1;
+	int *sock = p2;
+	int *next_fd = p3;
+	int fd;
+
+	fd = zsock_accept(*sock, NULL, NULL);
+	if (fd < 0) {
+		return;
+	}
+
+	(void)zsock_close(fd);
+
+	if (stream_frame_for(ep, 4, NULL, 0) < 0) {
+		return;
+	}
+
+	*next_fd = zsock_accept(*sock, NULL, NULL);
+}
+
+ZTEST(net_socket_quic, test_540_stream_closed_while_its_frame_is_delivered)
+{
+	static K_THREAD_STACK_DEFINE(stack, 4096);
+	static struct k_thread thread;
+	static const uint8_t data[] = { 'A', 'B', 'C', 'D' };
+	static int sock;
+	static int next_fd;
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_context *ctx;
+	uint8_t buf[sizeof(data)];
+	atomic_val_t listen_ref;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54354");
+	listen_ref = atomic_get(&ctx->refcount);
+	next_fd = -1;
+
+	ep->is_server = true;
+	ep->rx_sl.max_bidi = 4;
+	ep->rx_fc.max_data = 1024;
+	ep->rx_fc.max_data_sent = 1024;
+	atomic_set(&ep->refcount, 1);
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	/* The application waits for streams at a higher priority, so it runs
+	 * as soon as the first stream is queued, before the data of the frame
+	 * that opened it is delivered.
+	 */
+	k_thread_create(&thread, stack, K_THREAD_STACK_SIZEOF(stack),
+			accept_and_close_thread, ep, &sock, &next_fd,
+			k_thread_priority_get(k_current_get()) - 1, 0, K_NO_WAIT);
+	k_sleep(K_MSEC(10));
+
+	ret = stream_frame_for(ep, 0, data, sizeof(data));
+	zexpect_true(ret >= 0, "STREAM frame handling failed (%d)", ret);
+
+	ret = k_thread_join(&thread, K_SECONDS(1));
+	zassert_ok(ret, "Application thread did not finish (%d)", ret);
+	zassert_true(next_fd >= 0, "Second stream not accepted (%d)", next_fd);
+
+	/* The data was sent on the first stream, so the second one has none */
+	ret = zsock_recv(next_fd, buf, sizeof(buf), ZSOCK_MSG_DONTWAIT);
+	zexpect_true(ret == -1 && errno == EAGAIN,
+		     "Second stream received %d bytes of the first one", ret);
+
+	ret = zsock_close(next_fd);
+	zexpect_ok(ret, "Cannot close stream socket (%d)", -errno);
+
+	/* Both streams are released, the first one after its frame */
+	zexpect_equal(atomic_get(&ctx->refcount), listen_ref,
+		      "A stream still holds the listening context");
+
+	(void)sys_slist_find_and_remove(&ctx->endpoints, &ep->node);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+static struct quic_endpoint *server_test_ep(void)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+
+	ep->is_server = true;
+
+	return ep;
+}
+
+ZTEST(net_socket_quic, test_520_accept_moves_stream_references)
+{
+	static struct quic_stream stream;
+	struct quic_context *child;
+	struct quic_context *ctx;
+	struct quic_endpoint *ep;
+	atomic_val_t listen_ref;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54365");
+
+	/* A connection of the listener with a stream that arrived before the
+	 * connection was accepted. The stream holds a reference to the
+	 * context it is on, as quic_get_stream() takes one.
+	 */
+	ep = server_test_ep();
+	ep->parent = ctx->listen;
+	ep->handshake.completed = true;
+	sys_slist_append(&ctx->endpoints, &ep->node);
+	link_test_stream(&stream, ctx, ep, 0);
+	atomic_inc(&ctx->refcount);
+	listen_ref = atomic_get(&ctx->refcount);
+
+	quic_connection_accept_enqueue(ep);
+
+	child = k_fifo_get(&ctx->pending.accept_q, K_NO_WAIT);
+	zassert_not_null(child, "Connection not enqueued for accept");
+	zexpect_equal_ptr(stream.conn, child, "Stream not moved to the connection");
+
+	/* The reference moves with the stream */
+	zexpect_equal(atomic_get(&ctx->refcount), listen_ref - 1,
+		      "Listening context keeps the reference of a moved stream");
+	zexpect_equal(atomic_get(&child->refcount), 2,
+		      "Connection context has no reference for its stream");
+
+	(void)sys_slist_find_and_remove(&child->streams, &stream.node);
+	(void)sys_slist_find_and_remove(&child->endpoints, &ep->node);
+	k_sem_reset(&ctx->pending.accept_sem);
+	quic_test_context_unref(child);
+	quic_test_context_unref(child);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+static void accept_enqueue_thread(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	quic_connection_accept_enqueue(p1);
+}
+
+ZTEST(net_socket_quic, test_534_stream_released_during_accept_hand_over)
+{
+	static K_THREAD_STACK_DEFINE(stack, 4096);
+	static struct k_thread thread;
+	static struct quic_stream stream;
+	struct quic_context *child;
+	struct quic_context *ctx;
+	struct quic_endpoint *ep;
+	atomic_val_t listen_ref;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54384");
+
+	/* A stream of a connection that is not accepted yet, taken by the
+	 * application from the listener and closed while the connection is
+	 * handed over.
+	 */
+	ep = server_test_ep();
+	ep->parent = ctx->listen;
+	ep->handshake.completed = true;
+	sys_slist_append(&ctx->endpoints, &ep->node);
+	link_test_stream(&stream, ctx, ep, QUIC_STREAM_ID_UNASSIGNED);
+	stream.sock = -1;
+	atomic_set(&stream.refcount, 1);
+	atomic_inc(&ctx->refcount);
+	listen_ref = atomic_get(&ctx->refcount);
+
+	/* The stream has no ID, so its release does not look up its
+	 * endpoint, which takes contexts_lock: the hand-over holds that
+	 * lock while it waits.
+	 */
+	quic_test_streams_lock(true);
+
+	k_thread_create(&thread, stack, K_THREAD_STACK_SIZEOF(stack), accept_enqueue_thread,
+			ep, NULL, NULL, K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+	k_sleep(K_MSEC(10));
+
+	zexpect_equal_ptr(stream.conn, ctx, "Stream moved while it can be released");
+
+	quic_test_stream_unref(&stream);
+	quic_test_streams_lock(false);
+
+	ret = k_thread_join(&thread, K_SECONDS(1));
+	zassert_ok(ret, "Hand-over did not finish (%d)", ret);
+
+	child = k_fifo_get(&ctx->pending.accept_q, K_NO_WAIT);
+	zassert_not_null(child, "Connection not enqueued for accept");
+
+	zexpect_is_null(stream.conn, "Released stream still on a context");
+	zexpect_equal(atomic_get(&ctx->refcount), listen_ref - 1,
+		      "Listening context reference of the stream not dropped once");
+	zexpect_equal(atomic_get(&child->refcount), 1,
+		      "Connection context holds a reference of the released stream");
+
+	(void)sys_slist_find_and_remove(&child->streams, &stream.node);
+	(void)sys_slist_find_and_remove(&child->endpoints, &ep->node);
+	k_sem_reset(&ctx->pending.accept_sem);
+	while (atomic_get(&child->refcount) > 0) {
+		quic_test_context_unref(child);
+	}
+
+	ep->parent = NULL;
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+ZTEST(net_socket_quic, test_530_failed_accept_releases_moved_streams)
+{
+	static int fds[64];
+	static struct quic_stream stream;
+	struct quic_context *child;
+	struct quic_context *ctx;
+	struct quic_endpoint *ep;
+	size_t fd_count = 0U;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54380");
+
+	/* A connection of the listener with a stream that arrived before the
+	 * connection was accepted and waits in the incoming queue.
+	 */
+	ep = server_test_ep();
+	ep->parent = ctx->listen;
+	ep->handshake.completed = true;
+	sys_slist_append(&ctx->endpoints, &ep->node);
+	link_test_stream(&stream, ctx, ep, QUIC_STREAM_ID_UNASSIGNED);
+	stream.sock = -1;
+	atomic_set(&stream.refcount, 1);
+	atomic_inc(&ctx->refcount);
+	k_fifo_put(&ctx->incoming.stream_q, &stream);
+	k_sem_give(&ctx->incoming.stream_sem);
+
+	quic_connection_accept_enqueue(ep);
+
+	child = k_fifo_peek_head(&ctx->pending.accept_q);
+	zassert_not_null(child, "Connection not enqueued for accept");
+	zassert_equal_ptr(stream.conn, child, "Stream not moved to the connection");
+
+	/* Only the stream is checked, so the test endpoint stays out of the
+	 * release of the connection.
+	 */
+	(void)sys_slist_find_and_remove(&child->endpoints, &ep->node);
+
+	/* No descriptor left for the accepted connection */
+	while (fd_count < ARRAY_SIZE(fds)) {
+		ret = zvfs_reserve_fd();
+		if (ret < 0) {
+			break;
+		}
+
+		fds[fd_count++] = ret;
+	}
+
+	zassert_true(fd_count < ARRAY_SIZE(fds), "Descriptor table not exhausted");
+
+	ret = zsock_accept(sock, NULL, NULL);
+	zexpect_equal(ret, -1, "Accept succeeded without a descriptor");
+	zexpect_equal(errno, ENOSPC, "Unexpected error %d", errno);
+
+	for (size_t i = 0U; i < fd_count; i++) {
+		zvfs_free_fd(fds[i]);
+	}
+
+	zexpect_equal(atomic_get(&stream.refcount), 0, "Moved stream not released");
+	zexpect_is_null(stream.conn, "Moved stream still on the connection");
+	zexpect_equal(atomic_get(&child->refcount), 0, "Connection context not released");
+
+	if (atomic_get(&child->refcount) > 0) {
+		(void)k_fifo_get(&child->incoming.stream_q, K_NO_WAIT);
+		(void)sys_slist_find_and_remove(&child->streams, &stream.node);
+		while (atomic_get(&child->refcount) > 0) {
+			quic_test_context_unref(child);
+		}
+	}
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+ZTEST(net_socket_quic, test_524_listener_close_releases_connections_not_accepted)
+{
+	static struct quic_stream stream;
+	struct quic_context *child;
+	struct quic_context *ctx;
+	struct quic_endpoint *ep;
+	int sock;
+	int ret;
+
+	/* A connection waits for accept when the listening socket closes */
+	ctx = open_test_listener(&sock, "127.0.0.1:54368");
+	ep = server_test_ep();
+	ep->parent = ctx->listen;
+	ep->handshake.completed = true;
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	/* with a stream that is moved to it and waits for accept as well */
+	link_test_stream(&stream, ctx, ep, QUIC_STREAM_ID_UNASSIGNED);
+	stream.sock = -1;
+	atomic_set(&stream.refcount, 1);
+	atomic_inc(&ctx->refcount);
+	k_fifo_put(&ctx->incoming.stream_q, &stream);
+	k_sem_give(&ctx->incoming.stream_sem);
+
+	quic_connection_accept_enqueue(ep);
+
+	child = k_fifo_peek_head(&ctx->pending.accept_q);
+	zassert_not_null(child, "Connection not enqueued for accept");
+	zassert_equal_ptr(stream.conn, child, "Stream not moved to the connection");
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+	zexpect_equal(atomic_get(&stream.refcount), 0,
+		      "Stream of the connection not released with the listener");
+	zexpect_equal(atomic_get(&child->refcount), 0,
+		      "Connection waiting for accept not released with the listener");
+
+	/* The listening socket is closed, but its context is still held,
+	 * for example by a hand-over that has just started
+	 */
+	ctx = open_test_listener(&sock, "127.0.0.1:54369");
+	atomic_inc(&ctx->refcount);
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+
+	ep = server_test_ep();
+	ep->parent = ctx->listen;
+	ep->handshake.completed = true;
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	quic_connection_accept_enqueue(ep);
+
+	zexpect_true(k_fifo_is_empty(&ctx->pending.accept_q),
+		     "Connection handed over to a closed listening socket");
+	zexpect_true(sys_slist_find(&ctx->endpoints, &ep->node, NULL),
+		     "Endpoint taken from a closed listening socket");
+
+	quic_test_context_unref(ctx);
+}
+
+ZTEST(net_socket_quic, test_526_no_stream_on_a_context_being_released)
+{
+	struct quic_stream *stream;
+	struct quic_context *ctx;
+	atomic_val_t ref;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54371");
+
+	/* The count of the context has reached zero, its teardown has not
+	 * run yet: a stream must not be added to it
+	 */
+	ref = atomic_get(&ctx->refcount);
+	atomic_set(&ctx->refcount, 0);
+
+	stream = quic_get_stream(ctx);
+	zexpect_is_null(stream, "Stream created on a context being released");
+	zexpect_equal(atomic_get(&ctx->refcount), 0, "Context brought back");
+
+	atomic_set(&ctx->refcount, ref);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+ZTEST(net_socket_quic, test_532_no_stream_queued_after_close)
+{
+	struct quic_stream *stream;
+	struct quic_context *ctx;
+	bool queued;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54382");
+
+	/* The receive path set up a stream the peer opened, and the socket
+	 * is closed before the stream is queued for accept.
+	 */
+	stream = quic_get_stream(ctx);
+	zassert_not_null(stream, "No stream");
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+	zassert_equal(atomic_get(&ctx->refcount), 1, "Only the stream holds the context");
+
+	queued = quic_ctx_queue_incoming_stream(ctx, stream);
+	zexpect_false(queued, "Stream queued on a closed socket");
+	zexpect_equal(atomic_get(&stream->refcount), 0, "Stream not released");
+	zexpect_equal(atomic_get(&ctx->refcount), 0, "Context not released");
+}
+
+ZTEST(net_socket_quic, test_533_no_stream_queued_on_a_released_connection)
+{
+	struct quic_stream *stream;
+	struct quic_context *child;
+	struct quic_context *ctx;
+	struct quic_endpoint *ep;
+	bool queued;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54383");
+
+	/* A connection waits for accept, and the receive path set up a
+	 * stream the peer opened on it when the listening socket is closed.
+	 */
+	ep = server_test_ep();
+	ep->parent = ctx->listen;
+	ep->handshake.completed = true;
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	quic_connection_accept_enqueue(ep);
+
+	child = k_fifo_peek_head(&ctx->pending.accept_q);
+	zassert_not_null(child, "Connection not enqueued for accept");
+
+	stream = quic_get_stream(child);
+	zassert_not_null(stream, "No stream");
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+	zassert_equal(atomic_get(&child->refcount), 1, "Only the stream holds the connection");
+
+	queued = quic_ctx_queue_incoming_stream(child, stream);
+	zexpect_false(queued, "Stream queued on a released connection");
+	zexpect_equal(atomic_get(&stream->refcount), 0, "Stream not released");
+	zexpect_equal(atomic_get(&child->refcount), 0, "Connection not released");
+}
+
+ZTEST(net_socket_quic, test_535_stream_frame_after_close_releases_the_stream)
+{
+	static const uint8_t data[] = { 'A', 'B', 'C', 'D' };
+	struct quic_endpoint *ep = server_test_ep();
+	struct quic_stream *stream;
+	struct quic_context *ctx;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54383");
+
+	/* A stream the peer opened earlier keeps the context in use after
+	 * the socket is closed.
+	 */
+	stream = quic_get_stream(ctx);
+	zassert_not_null(stream, "No stream");
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+	zassert_equal(atomic_get(&ctx->refcount), 1, "Only the stream holds the context");
+
+	ep->rx_sl.max_bidi = 4;
+	ep->rx_fc.max_data = 1024;
+	ep->rx_fc.max_data_sent = 1024;
+	atomic_set(&ep->refcount, 1);
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	/* A STREAM frame opens a new stream on the closed socket. The stream
+	 * is released at once, with the reference the receive path holds
+	 * while the frame is handled. The frame is consumed so that the rest
+	 * of the packet is handled and acknowledged, and the stream gives its
+	 * slot of the stream limit back, also when the frame arrives again.
+	 */
+	for (int i = 0; i < 2; i++) {
+		ret = stream_frame_for(ep, 0, data, sizeof(data));
+		zexpect_true(ret >= 0, "Packet dropped (%d)", ret);
+		zexpect_equal(ep->rx_sl.open_bidi, 0, "Stream slot not given back (%" PRIu64 ")",
+			      ep->rx_sl.open_bidi);
+		zexpect_equal(ep->rx_sl.total_bidi, 0, "Stream counted as opened (%" PRIu64 ")",
+			      ep->rx_sl.total_bidi);
+		zexpect_equal(atomic_get(&ctx->refcount), 1,
+			      "The stream of the frame still holds the closed context");
+	}
+
+	(void)sys_slist_find_and_remove(&ctx->endpoints, &ep->node);
+	quic_test_stream_unref(stream);
+	zexpect_equal(atomic_get(&ctx->refcount), 0, "Context not released");
 }
 
 ZTEST(net_socket_quic, test_488_token_replay_entry_survives_the_expiry_second)

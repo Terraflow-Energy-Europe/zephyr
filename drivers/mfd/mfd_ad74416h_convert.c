@@ -62,6 +62,21 @@ int64_t ad74416h_adc_code_to_nv(uint8_t range, uint32_t code)
 	return r->zero_nv + div_round(r->span_nv * (int64_t)code, ADC_FULL_SCALE);
 }
 
+uint32_t ad74416h_adc_nv_to_code(uint8_t range, int64_t nv)
+{
+	const struct adc_range_info *r;
+	int64_t code;
+
+	if (range >= ARRAY_SIZE(adc_ranges)) {
+		return 0;
+	}
+
+	r = &adc_ranges[range];
+	code = div_round((nv - r->zero_nv) * ADC_FULL_SCALE, r->span_nv);
+
+	return CLAMP(code, 0, ADC_FULL_SCALE - 1);
+}
+
 int64_t ad74416h_adc_code_to_na(uint8_t range, uint32_t code, uint32_t rsense_mohm)
 {
 	if (rsense_mohm == 0) {
@@ -70,6 +85,12 @@ int64_t ad74416h_adc_code_to_na(uint8_t range, uint32_t code, uint32_t rsense_mo
 
 	/* I[nA] = V[nV] / R[ohm] = V[nV] * 1000 / R[mohm] */
 	return div_round(ad74416h_adc_code_to_nv(range, code) * 1000, rsense_mohm);
+}
+
+uint32_t ad74416h_adc_na_to_code(uint8_t range, int64_t na, uint32_t rsense_mohm)
+{
+	/* V[nV] = I[nA] * R[mohm] / 1000 */
+	return ad74416h_adc_nv_to_code(range, div_round(na * rsense_mohm, 1000));
 }
 
 int64_t ad74416h_rtd_code_to_mohm(uint8_t range, uint32_t code)
@@ -150,6 +171,57 @@ int64_t ad74416h_diag_code_to_value(uint8_t diag, uint16_t code, int32_t aux)
 	}
 }
 
+/* Inverse of diag_scale() plus an offset, clamped to a 16-bit code */
+static uint16_t diag_unscale(int64_t value, int64_t offset, int64_t scale_num_uv,
+			     int64_t scale_den)
+{
+	int64_t code = div_round((value - offset) * DIAG_FULL_SCALE * scale_den, scale_num_uv);
+
+	return CLAMP(code, 0, UINT16_MAX);
+}
+
+uint16_t ad74416h_diag_value_to_code(uint8_t diag, int64_t value, int32_t aux)
+{
+	int64_t code;
+
+	switch (diag) {
+	case AD74416H_DIAG_AGND:
+	case AD74416H_DIAG_LVIN:
+		return diag_unscale(value, 0, 2500000, 1);
+	case AD74416H_DIAG_TEMP:
+		code = div_round((value + 40000) * 895, 100000) + 2034;
+		return CLAMP(code, 0, UINT16_MAX);
+	case AD74416H_DIAG_DVCC:
+		return diag_unscale(value, 0, 25000000, 3);
+	case AD74416H_DIAG_AVCC:
+		return diag_unscale(value, 0, 17500000, 1);
+	case AD74416H_DIAG_LDO1V8:
+		return diag_unscale(value, 0, 7500000, 1);
+	case AD74416H_DIAG_AVDD_HI:
+	case AD74416H_DIAG_AVDD_LO:
+	case AD74416H_DIAG_AVDD_CH:
+		return diag_unscale(value, 0, 2500000000LL, 52);
+	case AD74416H_DIAG_AVSS:
+		return diag_unscale(value, -20000000, 31017000, 1);
+	case AD74416H_DIAG_DO_VDD:
+		return diag_unscale(value, 0, 2500000000LL, 64);
+	case AD74416H_DIAG_VSENSEP:
+		if (aux == INT32_MIN) {
+			return diag_unscale(value, -20000000, 50000000, 1);
+		}
+		return diag_unscale(value, -(int64_t)aux, 60000000, 1);
+	case AD74416H_DIAG_VSENSEN:
+		return diag_unscale(value, -20000000, 50000000, 1);
+	case AD74416H_DIAG_I_DO_SRC:
+		if (aux <= 0) {
+			return 0;
+		}
+		return diag_unscale(value * aux, 0, 500000LL * 1000, 1);
+	default:
+		return 0;
+	}
+}
+
 int ad74416h_dac_uv_to_code(bool bipolar, int32_t uv, uint16_t *code)
 {
 	int64_t c;
@@ -170,6 +242,15 @@ int ad74416h_dac_uv_to_code(bool bipolar, int32_t uv, uint16_t *code)
 	return 0;
 }
 
+int32_t ad74416h_dac_code_to_uv(bool bipolar, uint16_t code)
+{
+	if (bipolar) {
+		return div_round((int64_t)code * 24000000, 65536) - 12000000;
+	}
+
+	return div_round((int64_t)code * 12000000, 65536);
+}
+
 int ad74416h_dac_ua_to_code(int32_t ua, uint16_t *code)
 {
 	if (ua < 0 || ua > 25000) {
@@ -178,6 +259,11 @@ int ad74416h_dac_ua_to_code(int32_t ua, uint16_t *code)
 
 	*code = MIN(div_round((int64_t)ua * 65536, 25000), UINT16_MAX);
 	return 0;
+}
+
+int32_t ad74416h_dac_code_to_ua(uint16_t code)
+{
+	return div_round((int64_t)code * 25000, 65536);
 }
 
 int ad74416h_din_threshold_fixed_mv_to_code(int32_t mv, uint8_t *code)
